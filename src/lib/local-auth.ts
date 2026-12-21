@@ -1,11 +1,27 @@
 import crypto from 'crypto';
 
-// Session signing secret read strictly from env with CSPRNG in-memory fallback.
-// Set JWT_SECRET in .env to keep sessions valid across server restarts.
+// Session signing secret read strictly from env.
+// In production, JWT_SECRET is mandatory (fail-fast) so sessions do not silently invalidate on restart.
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
+export function resolveJwtSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env['JWT_SECRET']?.trim();
+  if (configured) {
+    if (configured.length < 16) {
+      throw new Error('WEAK_JWT_SECRET: JWT_SECRET must be at least 16 characters long.');
+    }
+    return configured;
+  }
+  if (env['NODE_ENV'] === 'production' && env['ALLOW_EPHEMERAL_JWT_SECRET'] !== 'true') {
+    throw new Error(
+      'MISSING_JWT_SECRET: JWT_SECRET environment variable is required in production to prevent silent session invalidation.',
+    );
+  }
+  return EPHEMERAL_SECRET;
+}
+
 function getJwtSecret(): string {
-  return process.env['JWT_SECRET'] || EPHEMERAL_SECRET;
+  return resolveJwtSecret();
 }
 
 export function hashPassword(password: string): string {

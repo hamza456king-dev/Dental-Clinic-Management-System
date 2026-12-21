@@ -1,4 +1,14 @@
 import { sqlite } from './index.ts';
+import { resolveDeploymentConfig } from './deploymentConfig.ts';
+
+export function assertMigrationModeCompatible(env: NodeJS.ProcessEnv = process.env): void {
+  const config = resolveDeploymentConfig(env);
+  if (config.mode === 'cloud') {
+    throw new Error(
+      'CLOUD_MIGRATION_REQUIRED: SQLite migrations (src/db/migrate.ts) cannot run under DEPLOYMENT_MODE=cloud. Use PostgreSQL migrations once cloud storage is provisioned.',
+    );
+  }
+}
 
 const MIGRATION_SQL = `
 CREATE TABLE IF NOT EXISTS clinics (
@@ -136,6 +146,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   clinic_id TEXT NOT NULL REFERENCES clinics(id),
   key TEXT NOT NULL,
   endpoint TEXT NOT NULL,
+  request_hash TEXT,
   status_code INTEGER NOT NULL,
   response_body TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -934,7 +945,40 @@ CREATE TABLE IF NOT EXISTS backup_history (
 `;
 
 export function runMigrations(): void {
+  assertMigrationModeCompatible();
+
+  // Safe pre-check for legacy databases that may already have idempotency_keys without the unique index
+  const existingTable = sqlite
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys'`)
+    .get() as { name: string } | undefined;
+
+  if (existingTable) {
+    const dupRow = sqlite
+      .prepare(
+        `SELECT clinic_id, key, COUNT(*) AS cnt
+         FROM idempotency_keys
+         GROUP BY clinic_id, key
+         HAVING COUNT(*) > 1
+         LIMIT 1`,
+      )
+      .get() as { clinic_id: string; key: string; cnt: number } | undefined;
+    if (dupRow) {
+      throw new Error(
+        `Migration aborted: duplicate idempotency_keys found for clinic_id=${dupRow.clinic_id}, key=${dupRow.key} (count=${dupRow.cnt}).`,
+      );
+    }
+  }
+
   sqlite.exec(MIGRATION_SQL);
+
+  // Safe idempotent column migration for existing databases
+  const idemCols = sqlite.prepare(`PRAGMA table_info(idempotency_keys)`).all() as Array<{ name: string }>;
+  if (!idemCols.some((c) => c.name === 'request_hash')) {
+    sqlite.exec(`ALTER TABLE idempotency_keys ADD COLUMN request_hash TEXT;`);
+  }
+  sqlite.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idempotency_clinic_key_idx ON idempotency_keys(clinic_id, key);`,
+  );
 
   // Full-text search index (FTS5) for lightning-fast Ctrl+K patient search
   try {

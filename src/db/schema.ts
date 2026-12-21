@@ -167,6 +167,7 @@ export const idempotencyKeys = sqliteTable(
     clinicId: text('clinic_id').references(() => clinics.id).notNull(),
     key: text('key').notNull(),
     endpoint: text('endpoint').notNull(),
+    requestHash: text('request_hash'),
     statusCode: integer('status_code').notNull(),
     responseBody: text('response_body', { mode: 'json' }).notNull(),
     createdAt: text('created_at').notNull().$defaultFn(nowIso),

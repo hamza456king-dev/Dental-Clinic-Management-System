@@ -45,15 +45,32 @@ function waitForHealth(port, timeoutMs = 15000) {
   });
 }
 
+function loadOrCreateDesktopJwtSecret(userDataDir) {
+  const fs = require('fs');
+  const crypto = require('crypto');
+  const secretPath = path.join(userDataDir, '.jwt_secret');
+  fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(secretPath)) {
+    const existing = fs.readFileSync(secretPath, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
+  return generated;
+}
+
 async function startLocalBackend() {
   const port = await findFreePort();
-  const dataDir = path.join(app.getPath('userData'), 'data');
+  const userDataDir = app.getPath('userData');
+  const dataDir = path.join(userDataDir, 'data');
   const serverEntry = path.join(__dirname, '..', 'dist-server', 'server.js');
   const fallbackEntry = path.join(__dirname, '..', 'server.ts');
 
   const env = {
     ...process.env,
     NODE_ENV: 'production',
+    DEPLOYMENT_MODE: 'electron',
+    JWT_SECRET: process.env.JWT_SECRET || loadOrCreateDesktopJwtSecret(userDataDir),
     BIND_HOST: '127.0.0.1',
     PORT: String(port),
     DATA_DIR: dataDir,

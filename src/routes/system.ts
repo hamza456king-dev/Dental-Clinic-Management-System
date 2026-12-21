@@ -13,7 +13,13 @@ import {
 import { createDatabaseBackup, listBackups, restoreDatabaseFromBackup } from '../db/backup.ts';
 import { verifyAuditChain, appendAuditLog } from '../lib/audit.ts';
 import { seedFiveSamplePatients } from '../db/seed-local.ts';
-import { requireAuth, requirePermission, type AuthRequest } from '../middleware/auth.ts';
+import {
+  hasPermission,
+  requireAnyPermission,
+  requireAuth,
+  requirePermission,
+  type AuthRequest,
+} from '../middleware/auth.ts';
 
 export const systemRouter = Router();
 systemRouter.use(requireAuth);
@@ -21,7 +27,7 @@ systemRouter.use(requireAuth);
 // ---------------------------------------------------------------------------
 // 1. LOCAL SYSTEM INFO & HEALTH
 // ---------------------------------------------------------------------------
-systemRouter.get('/system/info', async (req: AuthRequest, res) => {
+systemRouter.get('/system/info', requirePermission('clinic:manage'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
     const [clinic] = await db.select().from(clinics).where(eq(clinics.id, clinicId)).limit(1);
@@ -142,101 +148,175 @@ systemRouter.post('/system/seed-sample', requirePermission('clinic:manage'), asy
 // ---------------------------------------------------------------------------
 // 5. FAST GLOBAL SEARCH (Ctrl+K) USING SQLITE FTS5
 // ---------------------------------------------------------------------------
-systemRouter.get('/search', async (req: AuthRequest, res) => {
-  try {
-    const clinicId = req.clinicId!;
-    const rawQ = String(req.query.q || '').trim();
-    if (!rawQ) {
-      const recentPatients = sqlite
-        .prepare(
-          `SELECT id, file_number, full_name, full_name_ar, phone, blood_type
-           FROM patients WHERE clinic_id = ? ORDER BY created_at DESC LIMIT 6`,
-        )
-        .all(clinicId);
-      res.json({ patients: recentPatients, invoices: [], appointments: [], materials: [] });
-      return;
-    }
+type SearchCategory = 'patients' | 'invoices' | 'appointments' | 'materials';
 
-    const like = `%${rawQ}%`;
-    let patientHits: unknown[] = [];
+const SEARCH_CATEGORY_PERMISSIONS: Record<SearchCategory, string> = {
+  patients: 'patients:read',
+  invoices: 'finance:read',
+  appointments: 'appointments:manage',
+  materials: 'inventory:read',
+};
 
-    // Try FTS5 prefix search safely (strip special FTS syntax characters)
-    const sanitizedFts = rawQ
-      .replace(/["'*():^~-]/g, ' ')
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((t) => `"${t}"*`)
-      .join(' ');
+const ALL_SEARCH_CATEGORIES: readonly SearchCategory[] = [
+  'patients',
+  'invoices',
+  'appointments',
+  'materials',
+];
 
-    if (sanitizedFts) {
-      try {
-        patientHits = sqlite
-          .prepare(
-            `SELECT p.id, p.file_number, p.full_name, p.full_name_ar, p.phone, p.blood_type
-             FROM patients_fts f
-             JOIN patients p ON p.id = f.patient_id
-             WHERE patients_fts MATCH ? AND p.clinic_id = ?
-             LIMIT 10`,
-          )
-          .all(sanitizedFts, clinicId);
-      } catch {
-        // fallback below if FTS query syntax rejected
+function isSearchCategory(value: string): value is SearchCategory {
+  return Object.prototype.hasOwnProperty.call(SEARCH_CATEGORY_PERMISSIONS, value);
+}
+
+systemRouter.get(
+  '/search',
+  requireAnyPermission('patients:read', 'finance:read', 'appointments:manage', 'inventory:read'),
+  async (req: AuthRequest, res) => {
+    try {
+      const clinicId = req.clinicId!;
+      const rawQ = String(req.query.q || '').trim();
+      const rawTypesParam = String(req.query.types ?? req.query.scope ?? '').trim();
+
+      let selectedCategories: SearchCategory[];
+      if (rawTypesParam) {
+        const requested = rawTypesParam
+          .split(',')
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean);
+        if (requested.length === 0) {
+          res.status(400).json({ error: 'Invalid search types filter.' });
+          return;
+        }
+        const invalid = requested.filter((t) => !isSearchCategory(t));
+        if (invalid.length > 0) {
+          res.status(400).json({ error: `Invalid search category: ${invalid.join(', ')}` });
+          return;
+        }
+        const typedRequested = Array.from(new Set(requested)) as SearchCategory[];
+        const forbidden = typedRequested.filter(
+          (category) => !hasPermission(req, SEARCH_CATEGORY_PERMISSIONS[category]),
+        );
+        if (forbidden.length > 0) {
+          const needed = forbidden.map((c) => SEARCH_CATEGORY_PERMISSIONS[c]).join(', ');
+          res.status(403).json({
+            error: `Forbidden: Missing required permission (${needed})`,
+          });
+          return;
+        }
+        selectedCategories = typedRequested;
+      } else {
+        selectedCategories = ALL_SEARCH_CATEGORIES.filter((category) =>
+          hasPermission(req, SEARCH_CATEGORY_PERMISSIONS[category]),
+        );
       }
+
+      const canPatients = selectedCategories.includes('patients');
+      const canInvoices = selectedCategories.includes('invoices');
+      const canAppointments = selectedCategories.includes('appointments');
+      const canMaterials = selectedCategories.includes('materials');
+
+      if (!rawQ) {
+        const recentPatients = canPatients
+          ? sqlite
+              .prepare(
+                `SELECT id, file_number, full_name, full_name_ar, phone, blood_type
+                 FROM patients WHERE clinic_id = ? ORDER BY created_at DESC LIMIT 6`,
+              )
+              .all(clinicId)
+          : [];
+        res.json({ patients: recentPatients, invoices: [], appointments: [], materials: [] });
+        return;
+      }
+
+      const like = `%${rawQ}%`;
+      let patientHits: unknown[] = [];
+
+      if (canPatients) {
+        // Try FTS5 prefix search safely (strip special FTS syntax characters)
+        const sanitizedFts = rawQ
+          .replace(/["'*():^~-]/g, ' ')
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((t) => `"${t}"*`)
+          .join(' ');
+
+        if (sanitizedFts) {
+          try {
+            patientHits = sqlite
+              .prepare(
+                `SELECT p.id, p.file_number, p.full_name, p.full_name_ar, p.phone, p.blood_type
+                 FROM patients_fts f
+                 JOIN patients p ON p.id = f.patient_id
+                 WHERE patients_fts MATCH ? AND p.clinic_id = ?
+                 LIMIT 10`,
+              )
+              .all(sanitizedFts, clinicId);
+          } catch {
+            // fallback below if FTS query syntax rejected
+          }
+        }
+
+        if (patientHits.length === 0) {
+          patientHits = sqlite
+            .prepare(
+              `SELECT id, file_number, full_name, full_name_ar, phone, blood_type
+               FROM patients
+               WHERE clinic_id = ?
+                 AND (full_name_ar LIKE ? OR full_name LIKE ? OR phone LIKE ? OR file_number LIKE ?)
+               LIMIT 10`,
+            )
+            .all(clinicId, like, like, like, like);
+        }
+      }
+
+      const invoiceHits = canInvoices
+        ? sqlite
+            .prepare(
+              `SELECT i.id, i.invoice_number, i.total_amount, i.balance_due, i.status, i.patient_id, p.full_name_ar AS patient_name
+               FROM patient_invoices i
+               JOIN patients p ON p.id = i.patient_id AND p.clinic_id = ?
+               WHERE i.clinic_id = ? AND (i.invoice_number LIKE ? OR p.full_name_ar LIKE ?)
+               ORDER BY i.issued_at DESC LIMIT 6`,
+            )
+            .all(clinicId, clinicId, like, like)
+        : [];
+
+      const apptHits = canAppointments
+        ? sqlite
+            .prepare(
+              `SELECT a.id, a.reason, a.start_time, a.status, a.patient_id, p.full_name_ar AS patient_name
+               FROM appointments a
+               JOIN patients p ON p.id = a.patient_id AND p.clinic_id = ?
+               WHERE a.clinic_id = ? AND (a.reason LIKE ? OR p.full_name_ar LIKE ?)
+               ORDER BY a.start_time DESC LIMIT 6`,
+            )
+            .all(clinicId, clinicId, like, like)
+        : [];
+
+      const materialHits = canMaterials
+        ? sqlite
+            .prepare(
+              `SELECT id, sku, name, name_ar, category
+               FROM materials
+               WHERE clinic_id = ? AND (sku LIKE ? OR name LIKE ? OR name_ar LIKE ?)
+               LIMIT 6`,
+            )
+            .all(clinicId, like, like, like)
+        : [];
+
+      res.json({
+        patients: patientHits,
+        invoices: invoiceHits,
+        appointments: apptHits,
+        materials: materialHits,
+      });
+    } catch (error) {
+      console.error('Global search failed:', error);
+      res.status(500).json({ error: 'Search failed.' });
     }
-
-    if (patientHits.length === 0) {
-      patientHits = sqlite
-        .prepare(
-          `SELECT id, file_number, full_name, full_name_ar, phone, blood_type
-           FROM patients
-           WHERE clinic_id = ?
-             AND (full_name_ar LIKE ? OR full_name LIKE ? OR phone LIKE ? OR file_number LIKE ?)
-           LIMIT 10`,
-        )
-        .all(clinicId, like, like, like, like);
-    }
-
-    const invoiceHits = sqlite
-      .prepare(
-        `SELECT i.id, i.invoice_number, i.total_amount, i.balance_due, i.status, i.patient_id, p.full_name_ar AS patient_name
-         FROM patient_invoices i
-         JOIN patients p ON p.id = i.patient_id
-         WHERE i.clinic_id = ? AND (i.invoice_number LIKE ? OR p.full_name_ar LIKE ?)
-         ORDER BY i.issued_at DESC LIMIT 6`,
-      )
-      .all(clinicId, like, like);
-
-    const apptHits = sqlite
-      .prepare(
-        `SELECT a.id, a.reason, a.start_time, a.status, a.patient_id, p.full_name_ar AS patient_name
-         FROM appointments a
-         JOIN patients p ON p.id = a.patient_id
-         WHERE a.clinic_id = ? AND (a.reason LIKE ? OR p.full_name_ar LIKE ?)
-         ORDER BY a.start_time DESC LIMIT 6`,
-      )
-      .all(clinicId, like, like);
-
-    const materialHits = sqlite
-      .prepare(
-        `SELECT id, sku, name, name_ar, category
-         FROM materials
-         WHERE clinic_id = ? AND (sku LIKE ? OR name LIKE ? OR name_ar LIKE ?)
-         LIMIT 6`,
-      )
-      .all(clinicId, like, like, like);
-
-    res.json({
-      patients: patientHits,
-      invoices: invoiceHits,
-      appointments: apptHits,
-      materials: materialHits,
-    });
-  } catch (error) {
-    console.error('Global search failed:', error);
-    res.status(500).json({ error: 'Search failed.' });
-  }
-});
+  },
+);
 
 // ---------------------------------------------------------------------------
 // 6. CSV PATIENT IMPORT

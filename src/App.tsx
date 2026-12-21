@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -55,16 +55,35 @@ import { DentalBrandMark } from './components/DentalBrandMark.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { AppointmentsView } from './components/AppointmentsView.tsx';
 import { PatientsView } from './components/PatientsView.tsx';
-import { PatientFileView } from './components/PatientFileView.tsx';
-import { ClinicalExecutionView } from './components/ClinicalExecutionView.tsx';
-import { InventoryPurchasingView } from './components/InventoryPurchasingView.tsx';
-import { FinanceFxView } from './components/FinanceFxView.tsx';
-import { ArchiveAnalyticsView } from './components/ArchiveAnalyticsView.tsx';
-import { ReportsCostingView } from './components/ReportsCostingView.tsx';
-import { SettingsSystemView } from './components/SettingsSystemView.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { GlobalSearchModal } from './components/GlobalSearchModal.tsx';
 import { ScreenLockOverlay } from './components/ScreenLockOverlay.tsx';
-import { DemoSandboxShell } from './components/DemoSandboxShell.tsx';
+
+const DemoSandboxShell = lazy(() =>
+  import('./components/DemoSandboxShell.tsx').then((m) => ({ default: m.DemoSandboxShell })),
+);
+
+const PatientFileView = lazy(() =>
+  import('./components/PatientFileView.tsx').then((m) => ({ default: m.PatientFileView })),
+);
+const ClinicalExecutionView = lazy(() =>
+  import('./components/ClinicalExecutionView.tsx').then((m) => ({ default: m.ClinicalExecutionView })),
+);
+const InventoryPurchasingView = lazy(() =>
+  import('./components/InventoryPurchasingView.tsx').then((m) => ({ default: m.InventoryPurchasingView })),
+);
+const FinanceFxView = lazy(() =>
+  import('./components/FinanceFxView.tsx').then((m) => ({ default: m.FinanceFxView })),
+);
+const ArchiveAnalyticsView = lazy(() =>
+  import('./components/ArchiveAnalyticsView.tsx').then((m) => ({ default: m.ArchiveAnalyticsView })),
+);
+const ReportsCostingView = lazy(() =>
+  import('./components/ReportsCostingView.tsx').then((m) => ({ default: m.ReportsCostingView })),
+);
+const SettingsSystemView = lazy(() =>
+  import('./components/SettingsSystemView.tsx').then((m) => ({ default: m.SettingsSystemView })),
+);
 
 export default function App() {
   const [lang, setLang] = useState<Lang>(() => {
@@ -348,12 +367,22 @@ export default function App() {
 
   if (demoToken) {
     return (
-      <DemoSandboxShell
-        lang={lang}
-        demoToken={demoToken}
-        onToggleLang={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))}
-        onExit={handleExitDemo}
-      />
+      <ErrorBoundary lang={lang}>
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[var(--color-app-bg)] flex items-center justify-center text-sm text-[var(--color-text-muted)]">
+              {t(lang, 'loadingWorkspace')}
+            </div>
+          }
+        >
+          <DemoSandboxShell
+            lang={lang}
+            demoToken={demoToken}
+            onToggleLang={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))}
+            onExit={handleExitDemo}
+          />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -593,7 +622,14 @@ export default function App() {
               {t(lang, 'loadingWorkspace')}
             </div>
           ) : (
-            <>
+            <ErrorBoundary lang={lang} key={`${activeTab}-${openedPatientFileId ?? 'list'}`}>
+              <Suspense
+                fallback={
+                  <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-12 text-center text-sm text-[var(--color-text-muted)]">
+                    {t(lang, 'loadingWorkspace')}
+                  </div>
+                }
+              >
               {activeTab === 'dashboard' && (
                 <DashboardView
                   lang={lang}
@@ -736,7 +772,8 @@ export default function App() {
                   onToast={showToast}
                 />
               )}
-            </>
+              </Suspense>
+            </ErrorBoundary>
           )}
         </main>
       </div>

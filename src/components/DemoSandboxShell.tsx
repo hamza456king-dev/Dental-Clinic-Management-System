@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -25,8 +25,12 @@ import {
 import { formatMoney, t } from '../i18n/translations.ts';
 import type { DemoArchiveBundle, DemoOverviewPayload, Lang, NavTab } from '../types/clinic.ts';
 import { DentalBrandMark } from './DentalBrandMark.tsx';
-import { ArchiveAnalyticsView } from './ArchiveAnalyticsView.tsx';
 import { DemoTourOverlay } from './DemoTourOverlay.tsx';
+import { ErrorBoundary } from './ErrorBoundary.tsx';
+
+const ArchiveAnalyticsView = lazy(() =>
+  import('./ArchiveAnalyticsView.tsx').then((m) => ({ default: m.ArchiveAnalyticsView })),
+);
 
 interface DemoSandboxShellProps {
   lang: Lang;
@@ -462,14 +466,24 @@ export function DemoSandboxShell({ lang, demoToken, onToggleLang, onExit }: Demo
                 )}
 
                 {activeTab === 'archive' && (
-                  <ArchiveAnalyticsView
-                    lang={lang}
-                    mode="demo"
-                    staff={overview.bootstrap.staff}
-                    branches={overview.bootstrap.branches}
-                    onFetchDemoArchive={fetchDemoArchive}
-                    demoRefreshKey={demoRefreshKey}
-                  />
+                  <ErrorBoundary compact lang={lang}>
+                    <Suspense
+                      fallback={
+                        <div className="rounded-2xl border border-[#DCEAF3] bg-white p-10 text-center text-xs text-[#6D8295]">
+                          {t(lang, 'loadingWorkspace')}
+                        </div>
+                      }
+                    >
+                      <ArchiveAnalyticsView
+                        lang={lang}
+                        mode="demo"
+                        staff={overview.bootstrap.staff}
+                        branches={overview.bootstrap.branches}
+                        onFetchDemoArchive={fetchDemoArchive}
+                        demoRefreshKey={demoRefreshKey}
+                      />
+                    </Suspense>
+                  </ErrorBoundary>
                 )}
 
                 {activeTab === 'appointments' && (

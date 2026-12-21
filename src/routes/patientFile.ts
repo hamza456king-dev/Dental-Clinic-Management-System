@@ -36,6 +36,7 @@ import {
 } from '../db/schema.ts';
 import { requireAuth, requirePermission, type AuthRequest } from '../middleware/auth.ts';
 import { appendAuditLog } from '../lib/audit.ts';
+import { logger } from '../lib/logger.ts';
 import { sha256Hex } from '../lib/local-auth.ts';
 import { captureFxSnapshot } from '../services/costing.ts';
 import { addDec, mulDec, subDec, cmpDec } from '../lib/decimal.ts';
@@ -70,11 +71,27 @@ function verifyMagicBytes(buf: Buffer, mime: string): boolean {
   return false;
 }
 
-function resolveSafeFilePath(storageKey: string): string {
-  const base = path.resolve(FILES_DIR);
-  const full = path.resolve(base, storageKey);
-  if (!full.startsWith(base + path.sep)) {
+export function resolveSafeFilePath(storageKey: string, baseDir: string = FILES_DIR): string {
+  const base = path.resolve(baseDir);
+  if (!fs.existsSync(base)) {
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  }
+  const realBase = fs.realpathSync(base);
+  const full = path.resolve(realBase, storageKey);
+  if (!full.startsWith(realBase + path.sep)) {
     throw new Error('PATH_TRAVERSAL: Invalid attachment path');
+  }
+
+  // Verify symlink resolution on existing file or nearest existing parent directory
+  let probe = full;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  const realProbe = fs.realpathSync(probe);
+  if (realProbe !== realBase && !realProbe.startsWith(realBase + path.sep)) {
+    throw new Error('SYMLINK_ESCAPE: Attachment path resolves outside storage root');
   }
   return full;
 }
@@ -436,6 +453,18 @@ patientFileRouter.get(
 
       timeline.sort((a, b) => (b.date > a.date ? 1 : b.date < a.date ? -1 : 0));
 
+      await withTx(async (tx) => {
+        await appendAuditLog(tx, {
+          clinicId,
+          actorUserId: req.clinicUser!.id,
+          actorEmail: req.clinicUser!.email,
+          action: 'PATIENT_FILE_VIEWED',
+          entityType: 'patient',
+          entityId: patientId,
+          afterState: { scope: 'patient_file_9tab' },
+        });
+      });
+
       res.json({
         patient,
         clinic: clinic
@@ -542,6 +571,13 @@ patientFileRouter.post(
       };
 
       const saved = await withTx(async (tx) => {
+        const [patient] = await tx
+          .select({ id: patients.id })
+          .from(patients)
+          .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+          .limit(1);
+        if (!patient) throw new Error('NOT_FOUND:Patient not found');
+
         const [existing] = await tx
           .select()
           .from(medicalHistories)
@@ -617,6 +653,10 @@ patientFileRouter.post(
 
       res.json({ medicalHistory: saved });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Medical history update failed:', error);
       res.status(500).json({ error: 'Failed to update medical history.' });
     }
@@ -638,18 +678,32 @@ patientFileRouter.post(
         res.status(400).json({ error: 'Medication name is required' });
         return;
       }
-      const [created] = await db
-        .insert(patientMedications)
-        .values({
-          clinicId,
-          patientId,
-          medicationName: medicationName.trim(),
-          dosage: dosage?.trim() || null,
-          frequency: frequency?.trim() || null,
-        })
-        .returning();
+      const created = await withTx(async (tx) => {
+        const [patient] = await tx
+          .select({ id: patients.id })
+          .from(patients)
+          .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+          .limit(1);
+        if (!patient) throw new Error('NOT_FOUND:Patient not found');
+
+        const [row] = await tx
+          .insert(patientMedications)
+          .values({
+            clinicId,
+            patientId,
+            medicationName: medicationName.trim(),
+            dosage: dosage?.trim() || null,
+            frequency: frequency?.trim() || null,
+          })
+          .returning();
+        return row;
+      });
       res.status(201).json({ medication: created });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Add medication failed:', error);
       res.status(500).json({ error: 'Failed to add medication.' });
     }
@@ -733,6 +787,7 @@ patientFileRouter.post(
             .from(procedureTemplates)
             .where(and(eq(procedureTemplates.id, templateId), eq(procedureTemplates.clinicId, clinicId)))
             .limit(1);
+          if (!tpl) throw new Error('NOT_FOUND: Procedure template not found');
         }
         if (!tpl && createExecution) {
           [tpl] = await tx
@@ -979,6 +1034,10 @@ patientFileRouter.post(
 
       res.status(201).json(result);
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '').trim() });
+        return;
+      }
       console.error('Chart procedure failed:', error);
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to save chart procedure.' });
     }
@@ -1024,30 +1083,45 @@ patientFileRouter.post(
         return;
       }
 
-      const [created] = await db
-        .insert(prescriptions)
-        .values({
-          clinicId,
-          patientId,
-          dentistId: req.clinicUser!.id,
-          medications,
-          instructions: instructions || null,
-          issuedAt: new Date().toISOString(),
-        })
-        .returning();
+      const created = await withTx(async (tx) => {
+        const [patient] = await tx
+          .select({ id: patients.id })
+          .from(patients)
+          .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+          .limit(1);
+        if (!patient) throw new Error('NOT_FOUND:Patient not found');
 
-      await appendAuditLog(db, {
-        clinicId,
-        actorUserId: req.clinicUser!.id,
-        actorEmail: req.clinicUser!.email,
-        action: 'PRESCRIPTION_ISSUED',
-        entityType: 'prescription',
-        entityId: created.id,
-        afterState: created,
+        const [row] = await tx
+          .insert(prescriptions)
+          .values({
+            clinicId,
+            patientId,
+            dentistId: req.clinicUser!.id,
+            medications,
+            instructions: instructions || null,
+            issuedAt: new Date().toISOString(),
+          })
+          .returning();
+
+        await appendAuditLog(tx, {
+          clinicId,
+          actorUserId: req.clinicUser!.id,
+          actorEmail: req.clinicUser!.email,
+          action: 'PRESCRIPTION_ISSUED',
+          entityType: 'prescription',
+          entityId: row.id,
+          afterState: row,
+        });
+
+        return row;
       });
 
       res.status(201).json({ prescription: created });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Create prescription failed:', error);
       res.status(500).json({ error: 'Failed to issue prescription.' });
     }
@@ -1176,13 +1250,29 @@ patientFileRouter.get(
         return;
       }
 
+      await withTx(async (tx) => {
+        await appendAuditLog(tx, {
+          clinicId,
+          actorUserId: req.clinicUser!.id,
+          actorEmail: req.clinicUser!.email,
+          action: 'ATTACHMENT_DOWNLOADED',
+          entityType: 'attachment',
+          entityId: attachmentId,
+          afterState: {
+            patientId: att.patientId,
+            category: att.category,
+            mimeType: att.mimeType,
+          },
+        });
+      });
+
       res.setHeader('Content-Type', att.mimeType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
       res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(att.fileName)}"`);
       fs.createReadStream(fullPath).pipe(res);
     } catch (error) {
-      console.error('Serve attachment failed:', error);
+      logger.error('serve_attachment_failed', error, { clinicId: req.clinicId });
       res.status(403).json({ error: 'Access denied' });
     }
   },

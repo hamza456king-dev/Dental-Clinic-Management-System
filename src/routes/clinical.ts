@@ -50,6 +50,7 @@ import {
   scheduleAppointmentReminders,
 } from './notifications.ts';
 import { addDec, cmpDec, mulDec, subDec, sumDec } from '../lib/decimal.ts';
+import { logger } from '../lib/logger.ts';
 
 export const clinicalRouter = Router();
 clinicalRouter.use(requireAuth);
@@ -103,23 +104,40 @@ clinicalRouter.post('/chairs', requirePermission('clinic:manage'), async (req: A
       res.status(400).json({ error: 'Missing required chair fields' });
       return;
     }
-    const [chair] = await db
-      .insert(chairs)
-      .values({ clinicId, branchId, code, name, nameAr })
-      .returning();
+    const chair = await withTx(async (tx) => {
+      const [branch] = await tx
+        .select({ id: branches.id })
+        .from(branches)
+        .where(and(eq(branches.id, branchId), eq(branches.clinicId, clinicId)))
+        .limit(1);
+      if (!branch) {
+        throw new Error('NOT_FOUND:Branch not found');
+      }
 
-    await recordAuditLog(db, {
-      clinicId,
-      actorUserId: req.clinicUser!.id,
-      actorEmail: req.clinicUser!.email,
-      action: 'CHAIR_CREATED',
-      entityType: 'chair',
-      entityId: chair.id,
-      afterState: chair,
+      const [created] = await tx
+        .insert(chairs)
+        .values({ clinicId, branchId, code, name, nameAr })
+        .returning();
+
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'CHAIR_CREATED',
+        entityType: 'chair',
+        entityId: created.id,
+        afterState: created,
+      });
+
+      return created;
     });
 
     res.status(201).json({ chair });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Create chair failed:', error);
     res.status(500).json({ error: 'Failed to create dental chair.' });
   }
@@ -284,6 +302,23 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
     }
 
     const result = await withTx(async (tx) => {
+      if (branchId) {
+        const [br] = await tx
+          .select({ id: branches.id })
+          .from(branches)
+          .where(and(eq(branches.id, branchId), eq(branches.clinicId, clinicId)))
+          .limit(1);
+        if (!br) throw new Error('NOT_FOUND:Branch not found');
+      }
+      if (primaryDentistId) {
+        const [dent] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(and(eq(users.id, primaryDentistId), eq(users.clinicId, clinicId)))
+          .limit(1);
+        if (!dent) throw new Error('NOT_FOUND:Primary dentist not found');
+      }
+
       const countRes = await tx
         .select({ count: sql<number>`count(*)` })
         .from(patients)
@@ -345,6 +380,10 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
 
     res.status(201).json({ patient: result });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Create patient failed:', error);
     res.status(500).json({ error: 'Failed to create patient record.' });
   }
@@ -405,6 +444,18 @@ clinicalRouter.get('/patients/:id', requirePermission('patients:read'), async (r
           .where(and(eq(toothFindings.odontogramId, odontogram.id), eq(toothFindings.clinicId, clinicId)))
       : [];
 
+    await withTx(async (tx) => {
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'PATIENT_VIEWED',
+        entityType: 'patient',
+        entityId: patientId,
+        afterState: { scope: 'patient_detail' },
+      });
+    });
+
     res.json({
       patient,
       medicalHistory: history ?? null,
@@ -416,7 +467,7 @@ clinicalRouter.get('/patients/:id', requirePermission('patients:read'), async (r
       toothFindings: findings,
     });
   } catch (error) {
-    console.error('Get patient detail failed:', error);
+    logger.error('get_patient_detail_failed', error, { clinicId: req.clinicId });
     res.status(500).json({ error: 'Failed to load patient profile.' });
   }
 });
@@ -431,29 +482,44 @@ clinicalRouter.post('/patients/:id/allergies', requirePermission('patients:write
       return;
     }
 
-    const [created] = await db
-      .insert(allergies)
-      .values({
-        clinicId,
-        patientId,
-        allergen,
-        severity: severity || 'moderate',
-        reaction: reaction || null,
-      })
-      .returning();
+    const created = await withTx(async (tx) => {
+      const [patient] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!patient) throw new Error('NOT_FOUND:Patient not found');
 
-    await recordAuditLog(db, {
-      clinicId,
-      actorUserId: req.clinicUser!.id,
-      actorEmail: req.clinicUser!.email,
-      action: 'ALLERGY_RECORDED',
-      entityType: 'allergy',
-      entityId: created.id,
-      afterState: created,
+      const [row] = await tx
+        .insert(allergies)
+        .values({
+          clinicId,
+          patientId,
+          allergen,
+          severity: severity || 'moderate',
+          reaction: reaction || null,
+        })
+        .returning();
+
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'ALLERGY_RECORDED',
+        entityType: 'allergy',
+        entityId: row.id,
+        afterState: row,
+      });
+
+      return row;
     });
 
     res.status(201).json({ allergy: created });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Add allergy failed:', error);
     res.status(500).json({ error: 'Failed to record allergy.' });
   }
@@ -472,30 +538,64 @@ clinicalRouter.patch('/patients/:id/medical', requirePermission('clinical:write'
       cardiacCondition?: boolean;
     };
 
-    const [existing] = await db
-      .select()
-      .from(medicalHistories)
-      .where(and(eq(medicalHistories.patientId, patientId), eq(medicalHistories.clinicId, clinicId)))
-      .limit(1);
+    const updated = await withTx(async (tx) => {
+      const [patient] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!patient) throw new Error('NOT_FOUND:Patient not found');
 
-    let updated;
-    if (existing) {
-      [updated] = await db
-        .update(medicalHistories)
-        .set({
-          bloodType: bloodType ?? existing.bloodType,
-          chronicDiseases: chronicDiseases ?? existing.chronicDiseases,
-          diabetes: diabetes ?? existing.diabetes,
-          hypertension: hypertension ?? existing.hypertension,
-          bleedingDisorder: bleedingDisorder ?? existing.bleedingDisorder,
-          cardiacCondition: cardiacCondition ?? existing.cardiacCondition,
-          updatedBy: req.clinicUser!.id,
-          updatedAt: new Date().toISOString(),
-        })
-        .where(eq(medicalHistories.id, existing.id))
-        .returning();
-    } else {
-      [updated] = await db
+      const [existing] = await tx
+        .select()
+        .from(medicalHistories)
+        .where(and(eq(medicalHistories.patientId, patientId), eq(medicalHistories.clinicId, clinicId)))
+        .limit(1);
+
+      if (existing) {
+        const [row] = await tx
+          .update(medicalHistories)
+          .set({
+            bloodType: bloodType ?? existing.bloodType,
+            chronicDiseases: chronicDiseases ?? existing.chronicDiseases,
+            diabetes: diabetes ?? existing.diabetes,
+            hypertension: hypertension ?? existing.hypertension,
+            bleedingDisorder: bleedingDisorder ?? existing.bleedingDisorder,
+            cardiacCondition: cardiacCondition ?? existing.cardiacCondition,
+            updatedBy: req.clinicUser!.id,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(and(eq(medicalHistories.id, existing.id), eq(medicalHistories.clinicId, clinicId)))
+          .returning();
+        await recordAuditLog(tx, {
+          clinicId,
+          actorUserId: req.clinicUser!.id,
+          actorEmail: req.clinicUser!.email,
+          action: 'MEDICAL_HISTORY_UPDATED',
+          entityType: 'medical_history',
+          entityId: row.id,
+          beforeState: {
+            patientId,
+            diabetes: existing.diabetes,
+            hypertension: existing.hypertension,
+            bleedingDisorder: existing.bleedingDisorder,
+            cardiacCondition: existing.cardiacCondition,
+            bloodType: existing.bloodType,
+          },
+          afterState: {
+            patientId,
+            diabetes: row.diabetes,
+            hypertension: row.hypertension,
+            bleedingDisorder: row.bleedingDisorder,
+            cardiacCondition: row.cardiacCondition,
+            bloodType: row.bloodType,
+            chronicDiseasesChanged: chronicDiseases !== undefined && chronicDiseases !== existing.chronicDiseases,
+          },
+        });
+        return row;
+      }
+
+      const [row] = await tx
         .insert(medicalHistories)
         .values({
           clinicId,
@@ -509,11 +609,33 @@ clinicalRouter.patch('/patients/:id/medical', requirePermission('clinical:write'
           updatedBy: req.clinicUser!.id,
         })
         .returning();
-    }
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'MEDICAL_HISTORY_CREATED',
+        entityType: 'medical_history',
+        entityId: row.id,
+        afterState: {
+          patientId,
+          diabetes: row.diabetes,
+          hypertension: row.hypertension,
+          bleedingDisorder: row.bleedingDisorder,
+          cardiacCondition: row.cardiacCondition,
+          bloodType: row.bloodType,
+          hasChronicDiseases: Boolean(chronicDiseases),
+        },
+      });
+      return row;
+    });
 
     res.json({ medicalHistory: updated });
   } catch (error) {
-    console.error('Update medical history failed:', error);
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    logger.error('update_medical_history_failed', error, { clinicId: req.clinicId });
     res.status(500).json({ error: 'Failed to update medical history.' });
   }
 });
@@ -535,78 +657,93 @@ clinicalRouter.put('/odontograms/:patientId/tooth', requirePermission('clinical:
       return;
     }
 
-    let [odo] = await db
-      .select()
-      .from(odontograms)
-      .where(and(eq(odontograms.patientId, patientId), eq(odontograms.clinicId, clinicId)))
-      .limit(1);
+    const saved = await withTx(async (tx) => {
+      const [patient] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!patient) throw new Error('NOT_FOUND:Patient not found');
 
-    if (!odo) {
-      [odo] = await db
-        .insert(odontograms)
-        .values({
-          clinicId,
-          patientId,
-          scheme: 'FDI',
-          dentitionType: dentitionType || 'permanent',
-        })
-        .returning();
-    }
+      let [odo] = await tx
+        .select()
+        .from(odontograms)
+        .where(and(eq(odontograms.patientId, patientId), eq(odontograms.clinicId, clinicId)))
+        .limit(1);
 
-    const [existing] = await db
-      .select()
-      .from(toothFindings)
-      .where(
-        and(
-          eq(toothFindings.odontogramId, odo.id),
-          eq(toothFindings.toothNumber, toothNumber),
-          eq(toothFindings.clinicId, clinicId),
-        ),
-      )
-      .limit(1);
+      if (!odo) {
+        [odo] = await tx
+          .insert(odontograms)
+          .values({
+            clinicId,
+            patientId,
+            scheme: 'FDI',
+            dentitionType: dentitionType || 'permanent',
+          })
+          .returning();
+      }
 
-    let saved;
-    if (existing) {
-      [saved] = await db
-        .update(toothFindings)
-        .set({
-          condition,
-          surfaces: surfaces ?? [],
-          notes: notes ?? null,
-          recordedBy: req.clinicUser!.id,
-          updatedAt: new Date().toISOString(),
-        })
-        .where(eq(toothFindings.id, existing.id))
-        .returning();
-    } else {
-      [saved] = await db
-        .insert(toothFindings)
-        .values({
-          clinicId,
-          odontogramId: odo.id,
-          patientId,
-          toothNumber,
-          condition,
-          surfaces: surfaces ?? [],
-          notes: notes ?? null,
-          recordedBy: req.clinicUser!.id,
-        })
-        .returning();
-    }
+      const [existing] = await tx
+        .select()
+        .from(toothFindings)
+        .where(
+          and(
+            eq(toothFindings.odontogramId, odo.id),
+            eq(toothFindings.toothNumber, toothNumber),
+            eq(toothFindings.clinicId, clinicId),
+          ),
+        )
+        .limit(1);
 
-    await recordAuditLog(db, {
-      clinicId,
-      actorUserId: req.clinicUser!.id,
-      actorEmail: req.clinicUser!.email,
-      action: 'ODONTOGRAM_TOOTH_UPDATED',
-      entityType: 'tooth_finding',
-      entityId: saved.id,
-      beforeState: existing ?? null,
-      afterState: saved,
+      let row;
+      if (existing) {
+        [row] = await tx
+          .update(toothFindings)
+          .set({
+            condition,
+            surfaces: surfaces ?? [],
+            notes: notes ?? null,
+            recordedBy: req.clinicUser!.id,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(and(eq(toothFindings.id, existing.id), eq(toothFindings.clinicId, clinicId)))
+          .returning();
+      } else {
+        [row] = await tx
+          .insert(toothFindings)
+          .values({
+            clinicId,
+            odontogramId: odo.id,
+            patientId,
+            toothNumber,
+            condition,
+            surfaces: surfaces ?? [],
+            notes: notes ?? null,
+            recordedBy: req.clinicUser!.id,
+          })
+          .returning();
+      }
+
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'ODONTOGRAM_TOOTH_UPDATED',
+        entityType: 'tooth_finding',
+        entityId: row.id,
+        beforeState: existing ?? null,
+        afterState: row,
+      });
+
+      return row;
     });
 
     res.json({ finding: saved });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Update odontogram failed:', error);
     res.status(500).json({ error: 'Failed to update tooth finding.' });
   }
@@ -666,6 +803,35 @@ clinicalRouter.post('/appointments', requirePermission('appointments:manage'), a
     const checkEndHHMM = localEndHHMM || end.toISOString().slice(11, 16);
 
     const created = await withTx(async (tx) => {
+      // Verify every referenced entity belongs to the current clinic
+      const [br] = await tx
+        .select({ id: branches.id })
+        .from(branches)
+        .where(and(eq(branches.id, effectiveBranchId), eq(branches.clinicId, clinicId)))
+        .limit(1);
+      if (!br) throw new Error('NOT_FOUND:Branch not found');
+
+      const [pat] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!pat) throw new Error('NOT_FOUND:Patient not found');
+
+      const [dent] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, dentistId), eq(users.clinicId, clinicId)))
+        .limit(1);
+      if (!dent) throw new Error('NOT_FOUND:Dentist not found');
+
+      const [ch] = await tx
+        .select({ id: chairs.id })
+        .from(chairs)
+        .where(and(eq(chairs.id, chairId), eq(chairs.clinicId, clinicId)))
+        .limit(1);
+      if (!ch) throw new Error('NOT_FOUND:Chair not found');
+
       // Enforce clinic working hours when configured for this branch & weekday
       const [wh] = await tx
         .select()
@@ -760,6 +926,10 @@ clinicalRouter.post('/appointments', requirePermission('appointments:manage'), a
 
     res.status(201).json({ appointment: created });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     if (error instanceof Error && error.message.startsWith('CONFLICT:')) {
       res.status(409).json({ error: error.message.replace('CONFLICT:', '') });
       return;
@@ -775,43 +945,62 @@ clinicalRouter.patch('/appointments/:id/status', requirePermission('appointments
     const apptId = String(req.params.id);
     const { status, reason } = req.body as { status: string; reason?: string };
 
-    const [existing] = await db
-      .select()
-      .from(appointments)
-      .where(and(eq(appointments.id, apptId), eq(appointments.clinicId, clinicId)))
-      .limit(1);
+    const updated = await withTx(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(appointments)
+        .where(and(eq(appointments.id, apptId), eq(appointments.clinicId, clinicId)))
+        .limit(1);
 
-    if (!existing) {
-      res.status(404).json({ error: 'Appointment not found' });
-      return;
-    }
+      if (!existing) {
+        throw new Error('NOT_FOUND:Appointment not found');
+      }
 
-    const [updated] = await db
-      .update(appointments)
-      .set({ status })
-      .where(eq(appointments.id, apptId))
-      .returning();
+      const [row] = await tx
+        .update(appointments)
+        .set({ status })
+        .where(and(eq(appointments.id, apptId), eq(appointments.clinicId, clinicId)))
+        .returning();
 
-    await db.insert(appointmentStatusHistory).values({
-      clinicId,
-      appointmentId: apptId,
-      fromStatus: existing.status,
-      toStatus: status,
-      changedBy: req.clinicUser!.id,
-      reason: reason || null,
-    });
-
-    if (status === 'cancelled' || status === 'no_show' || status === 'completed') {
-      await cancelPendingAppointmentReminders(db, {
+      await tx.insert(appointmentStatusHistory).values({
         clinicId,
         appointmentId: apptId,
-        reason: `Appointment transitioned to ${status}`,
+        fromStatus: existing.status,
+        toStatus: status,
+        changedBy: req.clinicUser!.id,
+        reason: reason || null,
       });
-    }
+
+      if (status === 'cancelled' || status === 'no_show' || status === 'completed') {
+        await cancelPendingAppointmentReminders(tx, {
+          clinicId,
+          appointmentId: apptId,
+          reason: `Appointment transitioned to ${status}`,
+        });
+      }
+
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'APPOINTMENT_STATUS_UPDATED',
+        entityType: 'appointment',
+        entityId: apptId,
+        beforeState: { status: existing.status },
+        afterState: { status, patientId: existing.patientId },
+        reason: reason || undefined,
+      });
+
+      return row;
+    });
 
     res.json({ appointment: updated });
   } catch (error) {
-    console.error('Update appointment status failed:', error);
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    logger.error('update_appointment_status_failed', error, { clinicId: req.clinicId });
     res.status(500).json({ error: 'Failed to update appointment status.' });
   }
 });
@@ -923,22 +1112,62 @@ clinicalRouter.post('/encounters', requirePermission('clinical:write'), async (r
       return;
     }
 
-    const [enc] = await db
-      .insert(encounters)
-      .values({
-        clinicId,
-        branchId: branchId || req.clinicUser!.branchId!,
-        patientId,
-        dentistId: dentistId || req.clinicUser!.id,
-        chairId: chairId || null,
-        status: 'open',
-        chiefComplaint: chiefComplaint || null,
-        examinationFindings: examinationFindings || null,
-      })
-      .returning();
+    const effectiveBranchId = branchId || req.clinicUser!.branchId!;
+    const effectiveDentistId = dentistId || req.clinicUser!.id;
+
+    const enc = await withTx(async (tx) => {
+      const [pat] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!pat) throw new Error('NOT_FOUND:Patient not found');
+
+      const [br] = await tx
+        .select({ id: branches.id })
+        .from(branches)
+        .where(and(eq(branches.id, effectiveBranchId), eq(branches.clinicId, clinicId)))
+        .limit(1);
+      if (!br) throw new Error('NOT_FOUND:Branch not found');
+
+      const [dent] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, effectiveDentistId), eq(users.clinicId, clinicId)))
+        .limit(1);
+      if (!dent) throw new Error('NOT_FOUND:Dentist not found');
+
+      if (chairId) {
+        const [ch] = await tx
+          .select({ id: chairs.id })
+          .from(chairs)
+          .where(and(eq(chairs.id, chairId), eq(chairs.clinicId, clinicId)))
+          .limit(1);
+        if (!ch) throw new Error('NOT_FOUND:Chair not found');
+      }
+
+      const [created] = await tx
+        .insert(encounters)
+        .values({
+          clinicId,
+          branchId: effectiveBranchId,
+          patientId,
+          dentistId: effectiveDentistId,
+          chairId: chairId || null,
+          status: 'open',
+          chiefComplaint: chiefComplaint || null,
+          examinationFindings: examinationFindings || null,
+        })
+        .returning();
+      return created;
+    });
 
     res.status(201).json({ encounter: enc });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Create encounter failed:', error);
     res.status(500).json({ error: 'Failed to create encounter.' });
   }
@@ -976,9 +1205,15 @@ clinicalRouter.post('/encounters/:id/notes', requirePermission('clinical:write')
         const [prev] = await tx
           .select()
           .from(clinicalNotes)
-          .where(and(eq(clinicalNotes.id, existingNoteId), eq(clinicalNotes.clinicId, clinicId)))
+          .where(
+            and(
+              eq(clinicalNotes.id, existingNoteId),
+              eq(clinicalNotes.clinicId, clinicId),
+              eq(clinicalNotes.encounterId, encounterId),
+            ),
+          )
           .limit(1);
-        if (!prev) throw new Error('Note not found');
+        if (!prev) throw new Error('NOT_FOUND:Note not found');
 
         const nextVer = prev.currentVersion + 1;
         const newStatus = prev.status === 'approved' || prev.status === 'amended' ? 'amended' : approveNow ? 'approved' : 'draft';
@@ -1001,6 +1236,23 @@ clinicalRouter.post('/encounters/:id/notes', requirePermission('clinical:write')
           content,
           authorId: req.clinicUser!.id,
           changeReason: changeReason || (prev.status === 'approved' ? 'Addendum to approved clinical note' : 'Draft revision'),
+        });
+
+        await recordAuditLog(tx, {
+          clinicId,
+          actorUserId: req.clinicUser!.id,
+          actorEmail: req.clinicUser!.email,
+          action: 'CLINICAL_NOTE_UPDATED',
+          entityType: 'clinical_note',
+          entityId: updated.id,
+          beforeState: { status: prev.status, version: prev.currentVersion },
+          afterState: {
+            encounterId,
+            patientId: enc.patientId,
+            status: newStatus,
+            version: nextVer,
+          },
+          reason: changeReason || undefined,
         });
 
         return updated;
@@ -1029,12 +1281,31 @@ clinicalRouter.post('/encounters/:id/notes', requirePermission('clinical:write')
         changeReason: approveNow ? 'Initial approved note' : 'Initial draft',
       });
 
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'CLINICAL_NOTE_CREATED',
+        entityType: 'clinical_note',
+        entityId: created.id,
+        afterState: {
+          encounterId,
+          patientId: enc.patientId,
+          status: created.status,
+          version: 1,
+        },
+      });
+
       return created;
     });
 
     res.status(201).json({ note });
   } catch (error) {
-    console.error('Save clinical note failed:', error);
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    logger.error('save_clinical_note_failed', error, { clinicId: req.clinicId });
     res.status(500).json({ error: 'Failed to save clinical note.' });
   }
 });
@@ -1101,6 +1372,15 @@ clinicalRouter.post(
       }
 
       const created = await withTx(async (tx) => {
+        for (const spec of materialsSpec ?? []) {
+          const [mat] = await tx
+            .select({ id: materials.id })
+            .from(materials)
+            .where(and(eq(materials.id, spec.materialId), eq(materials.clinicId, clinicId)))
+            .limit(1);
+          if (!mat) throw new Error('NOT_FOUND:Material not found');
+        }
+
         const [tpl] = await tx
           .insert(procedureTemplates)
           .values({
@@ -1148,6 +1428,10 @@ clinicalRouter.post(
 
       res.status(201).json({ template: created });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Create procedure template failed:', error);
       res.status(500).json({ error: 'Failed to create procedure template.' });
     }
@@ -1182,6 +1466,15 @@ clinicalRouter.post(
       }
 
       const newVer = await withTx(async (tx) => {
+        for (const spec of materialsSpec ?? []) {
+          const [mat] = await tx
+            .select({ id: materials.id })
+            .from(materials)
+            .where(and(eq(materials.id, spec.materialId), eq(materials.clinicId, clinicId)))
+            .limit(1);
+          if (!mat) throw new Error('NOT_FOUND:Material not found');
+        }
+
         const nextNum = tpl.currentVersionNumber + 1;
         const [ver] = await tx
           .insert(procedureTemplateVersions)
@@ -1211,6 +1504,10 @@ clinicalRouter.post(
 
       res.status(201).json({ version: newVer });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Create template version failed:', error);
       res.status(500).json({ error: 'Failed to create template version.' });
     }
@@ -1254,13 +1551,28 @@ clinicalRouter.post('/treatment-plans', requirePermission('clinical:write'), asy
       return;
     }
 
+    const effectiveDentistId = dentistId || req.clinicUser!.id;
     const plan = await withTx(async (tx) => {
+      const [pat] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!pat) throw new Error('NOT_FOUND:Patient not found');
+
+      const [dent] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, effectiveDentistId), eq(users.clinicId, clinicId)))
+        .limit(1);
+      if (!dent) throw new Error('NOT_FOUND:Dentist not found');
+
       const [createdPlan] = await tx
         .insert(treatmentPlans)
         .values({
           clinicId,
           patientId,
-          dentistId: dentistId || req.clinicUser!.id,
+          dentistId: effectiveDentistId,
           title,
           status: 'proposed',
         })
@@ -1273,7 +1585,7 @@ clinicalRouter.post('/treatment-plans', requirePermission('clinical:write'), asy
             .from(procedureTemplates)
             .where(and(eq(procedureTemplates.id, item.templateId), eq(procedureTemplates.clinicId, clinicId)))
             .limit(1);
-          if (!tpl) continue;
+          if (!tpl) throw new Error('NOT_FOUND:Procedure template not found');
           const [ver] = await tx
             .select()
             .from(procedureTemplateVersions)
@@ -1310,6 +1622,10 @@ clinicalRouter.post('/treatment-plans', requirePermission('clinical:write'), asy
 
     res.status(201).json({ plan });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Create treatment plan failed:', error);
     res.status(500).json({ error: 'Failed to create treatment plan.' });
   }
@@ -1406,8 +1722,59 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
 
     const execCurrency = currencyCode || tpl.currencyCode || 'USD';
     const price = agreedPrice || ver.defaultPrice;
+    const effectiveDentistId = dentistId || req.clinicUser!.id;
+    const effectiveBranchId = req.clinicUser!.branchId!;
 
     const created = await withTx(async (tx) => {
+      const [pat] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!pat) throw new Error('NOT_FOUND:Patient not found');
+
+      const [enc] = await tx
+        .select({ id: encounters.id, patientId: encounters.patientId, branchId: encounters.branchId })
+        .from(encounters)
+        .where(and(eq(encounters.id, encounterId), eq(encounters.clinicId, clinicId)))
+        .limit(1);
+      if (!enc || enc.patientId !== patientId) {
+        throw new Error('NOT_FOUND:Encounter not found for this patient');
+      }
+
+      if (planItemId) {
+        const [pItem] = await tx
+          .select({ id: treatmentPlanItems.id, planId: treatmentPlanItems.planId })
+          .from(treatmentPlanItems)
+          .where(and(eq(treatmentPlanItems.id, planItemId), eq(treatmentPlanItems.clinicId, clinicId)))
+          .limit(1);
+        if (!pItem) throw new Error('NOT_FOUND:Treatment plan item not found');
+        const [parentPlan] = await tx
+          .select({ id: treatmentPlans.id, patientId: treatmentPlans.patientId })
+          .from(treatmentPlans)
+          .where(and(eq(treatmentPlans.id, pItem.planId), eq(treatmentPlans.clinicId, clinicId)))
+          .limit(1);
+        if (!parentPlan || parentPlan.patientId !== patientId) {
+          throw new Error('NOT_FOUND:Treatment plan item does not belong to this patient');
+        }
+      }
+
+      const [dent] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, effectiveDentistId), eq(users.clinicId, clinicId)))
+        .limit(1);
+      if (!dent) throw new Error('NOT_FOUND:Dentist not found');
+
+      if (chairId) {
+        const [ch] = await tx
+          .select({ id: chairs.id })
+          .from(chairs)
+          .where(and(eq(chairs.id, chairId), eq(chairs.clinicId, clinicId)))
+          .limit(1);
+        if (!ch) throw new Error('NOT_FOUND:Chair not found');
+      }
+
       const fx = await captureFxSnapshot(tx, clinicId, execCurrency, 'USD');
       if (!fx) {
         throw new Error(`MISSING_FX: لا يوجد سعر صرف نشط من ${execCurrency} إلى USD`);
@@ -1418,13 +1785,13 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
         .insert(procedureExecutions)
         .values({
           clinicId,
-          branchId: req.clinicUser!.branchId!,
+          branchId: enc.branchId || effectiveBranchId,
           encounterId,
           patientId,
           planItemId: planItemId || null,
           templateId: tpl.id,
           templateVersionId: ver.id,
-          dentistId: dentistId || req.clinicUser!.id,
+          dentistId: effectiveDentistId,
           chairId: chairId || null,
           toothNumber: toothNumber || null,
           status: 'draft',
@@ -1443,6 +1810,10 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
 
     res.status(201).json({ execution: created });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Create execution failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to create execution.' });
   }
@@ -1524,6 +1895,14 @@ clinicalRouter.post(
             : (ver?.materialsSpec || []).map((m) => ({ materialId: m.materialId, quantityBase: m.quantityBase }));
 
         for (const mat of itemsToConsume) {
+          const [ownedMat] = await tx
+            .select({ id: materials.id })
+            .from(materials)
+            .where(and(eq(materials.id, mat.materialId), eq(materials.clinicId, clinicId)))
+            .limit(1);
+          if (!ownedMat) {
+            throw new Error('NOT_FOUND:Material not found');
+          }
           if (cmpDec(mat.quantityBase, '0') > 0) {
             await allocateFefoAndConsume(tx, {
               clinicId,
@@ -1579,6 +1958,10 @@ clinicalRouter.post(
       res.json(result);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to approve execution';
+      if (msg.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: msg.replace('NOT_FOUND:', '').trim() });
+        return;
+      }
       if (msg.startsWith('INSUFFICIENT_VALID_STOCK:')) {
         res.status(409).json({ error: msg.replace('INSUFFICIENT_VALID_STOCK:', '').trim(), code: 'INSUFFICIENT_VALID_STOCK' });
         return;
@@ -1627,6 +2010,12 @@ clinicalRouter.post(
 
         const created = [];
         for (const item of items) {
+          const [ownedMat] = await tx
+            .select({ id: materials.id })
+            .from(materials)
+            .where(and(eq(materials.id, item.materialId), eq(materials.clinicId, clinicId)))
+            .limit(1);
+          if (!ownedMat) throw new Error('NOT_FOUND:Material not found');
           if (cmpDec(item.quantityBase, '0') <= 0) continue;
           const lockedLots = sqlite
             .prepare(
@@ -1687,7 +2076,8 @@ clinicalRouter.post(
       res.status(201).json({ reservations });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to reserve stock';
-      res.status(msg.startsWith('INSUFFICIENT') ? 409 : 400).json({ error: msg.replace(/^[A-Z_]+:/, '') });
+      const status = msg.startsWith('NOT_FOUND:') ? 404 : msg.startsWith('INSUFFICIENT') ? 409 : 400;
+      res.status(status).json({ error: msg.replace(/^[A-Z_]+:/, '') });
     }
   },
 );
@@ -1714,7 +2104,11 @@ clinicalRouter.post(
       res.json(reversed);
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to reverse execution';
-      const status = msg.startsWith('ALREADY_INVOICED') || msg.startsWith('INVALID_STATE') ? 409 : 400;
+      const status = msg.startsWith('NOT_FOUND:')
+        ? 404
+        : msg.startsWith('ALREADY_INVOICED') || msg.startsWith('INVALID_STATE')
+          ? 409
+          : 400;
       res.status(status).json({ error: msg.replace(/^[A-Z_]+:/, '') });
     }
   },

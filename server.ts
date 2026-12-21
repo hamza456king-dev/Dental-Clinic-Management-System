@@ -5,7 +5,10 @@ import * as dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import { runMigrations } from './src/db/migrate.ts';
 import { startDailyBackupScheduler } from './src/db/backup.ts';
-import { isSqliteIntegrityOk, DB_PATH } from './src/db/index.ts';
+import { isSqliteIntegrityOk, DATA_DIR } from './src/db/index.ts';
+import { assertDeploymentConfig, acquireInstanceLock } from './src/db/deploymentConfig.ts';
+import { resolveJwtSecret } from './src/lib/local-auth.ts';
+import { logger } from './src/lib/logger.ts';
 import { setupRouter } from './src/routes/setup.ts';
 import { clinicalRouter } from './src/routes/clinical.ts';
 import { financeInventoryRouter } from './src/routes/financeInventory.ts';
@@ -17,7 +20,34 @@ import { demoRouter } from './src/routes/demo.ts';
 
 dotenv.config();
 
+let releaseInstanceLock: (() => void) | null = null;
+
 async function startServer() {
+  const deploymentConfig = assertDeploymentConfig();
+  resolveJwtSecret();
+  for (const warning of deploymentConfig.warnings) {
+    logger.warn('deployment_warning', { message: warning });
+  }
+
+  if (process.env['DISABLE_INSTANCE_LOCK'] !== 'true') {
+    releaseInstanceLock = acquireInstanceLock(DATA_DIR, { mode: deploymentConfig.mode });
+    const cleanupLock = () => {
+      if (releaseInstanceLock) {
+        releaseInstanceLock();
+        releaseInstanceLock = null;
+      }
+    };
+    process.once('exit', cleanupLock);
+    process.once('SIGINT', () => {
+      cleanupLock();
+      process.exit(0);
+    });
+    process.once('SIGTERM', () => {
+      cleanupLock();
+      process.exit(0);
+    });
+  }
+
   // Run idempotent offline SQLite schema migrations & FTS5 triggers before accepting requests
   runMigrations();
   startDailyBackupScheduler();
@@ -47,6 +77,11 @@ async function startServer() {
     }),
   );
 
+  const isProd = process.env['NODE_ENV'] === 'production';
+  const scriptSrc = isProd ? "script-src 'self'" : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+  const styleSrc = isProd ? "style-src 'self' 'unsafe-inline'" : "style-src 'self' 'unsafe-inline'";
+  const connectSrc = isProd ? "connect-src 'self'" : "connect-src 'self' ws: wss:";
+
   // Security headers compatible with local Electron desktop, Three.js WebGL, local fonts, and preview iframe
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -58,7 +93,7 @@ async function startServer() {
     }
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'",
+      `default-src 'self'; ${scriptSrc}; ${styleSrc}; img-src 'self' data: blob:; font-src 'self' data:; ${connectSrc}; object-src 'none'; base-uri 'self'`,
     );
     next();
   });
@@ -68,7 +103,9 @@ async function startServer() {
       status: 'ok',
       service: 'dental-clinic-os',
       mode: 'offline-local-sqlite',
-      dbPath: DB_PATH,
+      deploymentMode: deploymentConfig.mode,
+      persistenceBackend: deploymentConfig.persistenceBackend,
+      horizontalScalingSupported: deploymentConfig.horizontalScalingSupported,
       integrityOk: isSqliteIntegrityOk(),
     });
   });
@@ -97,11 +134,20 @@ async function startServer() {
   }
 
   app.listen(PORT, HOST, () => {
-    console.log(`Dental Clinic OS offline server running on http://${HOST}:${PORT}`);
+    logger.info('server_started', {
+      host: HOST,
+      port: PORT,
+      deploymentMode: deploymentConfig.mode,
+      persistenceBackend: deploymentConfig.persistenceBackend,
+    });
   });
 }
 
 startServer().catch((err) => {
-  console.error('Server startup error:', err);
+  if (releaseInstanceLock) {
+    releaseInstanceLock();
+    releaseInstanceLock = null;
+  }
+  logger.error('server_startup_error', err);
   process.exit(1);
 });

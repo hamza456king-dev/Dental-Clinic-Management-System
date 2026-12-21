@@ -8,6 +8,7 @@ import {
   notificationJobs,
   notificationTemplates,
   patientNotificationPreferences,
+  patients,
 } from '../db/schema.ts';
 import { requireAuth, requirePermission, type AuthRequest } from '../middleware/auth.ts';
 import { recordAuditLog } from '../services/costing.ts';
@@ -231,6 +232,16 @@ notificationsRouter.patch(
       const clinicId = req.clinicId!;
       const patientId = String(req.params.id);
       const { channel = 'whatsapp', optInStatus } = req.body as { channel?: string; optInStatus: boolean };
+
+      const [patient] = await db
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!patient) {
+        res.status(404).json({ error: 'Patient not found' });
+        return;
+      }
 
       const [saved] = await db
         .insert(patientNotificationPreferences)

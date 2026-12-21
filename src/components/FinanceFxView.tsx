@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Banknote, CheckCircle2, ClipboardList, FilePlus2, Info, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import { cmpDec, divDec, formatDecimalString, subDec } from '../lib/decimal.ts';
@@ -84,6 +84,28 @@ export function FinanceFxView({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const pendingIdempotencyKeysRef = useRef<Map<string, string>>(new Map());
+  const inFlightRef = useRef(false);
+
+  const createClientIdempotencyKey = (prefix: string): string => {
+    const id =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    return `${prefix}-${id}`;
+  };
+
+  const getOrCreateActionKey = (prefix: string, actionSignature: string): string => {
+    const existing = pendingIdempotencyKeysRef.current.get(actionSignature);
+    if (existing) return existing;
+    const created = createClientIdempotencyKey(prefix);
+    pendingIdempotencyKeysRef.current.set(actionSignature, created);
+    return created;
+  };
+
+  const clearActionKey = (actionSignature: string): void => {
+    pendingIdempotencyKeysRef.current.delete(actionSignature);
+  };
 
   const effectivePayInvoiceId =
     payInvoiceId && invoices.some((i) => i.id === payInvoiceId)
@@ -126,13 +148,15 @@ export function FinanceFxView({
   };
 
   const runConfirmed = async () => {
-    if (!confirmAction) return;
+    if (!confirmAction || inFlightRef.current) return;
+    inFlightRef.current = true;
     setBusy(true);
     setMsg(null);
     try {
       await confirmAction.run();
       await onRefresh();
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
       setConfirmAction(null);
     }
@@ -167,7 +191,14 @@ export function FinanceFxView({
 
     if (payMode === 'single') {
       if (!effectivePayCashAccountId || !payAmount.trim()) return;
-      const idemKey = `pay-${effectivePayInvoiceId}-${payAmount.trim()}-${Date.now()}`;
+      const payload = {
+        invoiceId: effectivePayInvoiceId,
+        cashAccountId: effectivePayCashAccountId,
+        amount: payAmount.trim(),
+        referenceNote: payNote.trim(),
+      };
+      const actionSig = `POST:/api/v1/payments:${JSON.stringify(payload)}`;
+      const idemKey = getOrCreateActionKey('pay', actionSig);
       setConfirmAction({
         title: lang === 'ar' ? 'تأكيد تحصيل الدفعة النقدية' : 'Confirm Payment Collection',
         desc:
@@ -178,16 +209,12 @@ export function FinanceFxView({
           const res = await authFetch('/api/v1/payments', {
             method: 'POST',
             headers: { 'Idempotency-Key': idemKey },
-            body: JSON.stringify({
-              invoiceId: effectivePayInvoiceId,
-              cashAccountId: effectivePayCashAccountId,
-              amount: payAmount.trim(),
-              referenceNote: payNote.trim(),
-            }),
+            body: JSON.stringify(payload),
           });
           const d = await res.json();
           if (!res.ok) setMsg({ type: 'err', text: d.error });
           else {
+            clearActionKey(actionSig);
             setPayAmount('');
             setPayNote('');
             setMsg({
@@ -210,7 +237,12 @@ export function FinanceFxView({
         .filter((leg) => leg.cashAccountId && leg.amount);
 
       if (preparedLegs.length === 0) return;
-      const idemKey = `multipay-${effectivePayInvoiceId}-${Date.now()}`;
+      const payload = {
+        invoiceId: effectivePayInvoiceId,
+        legs: preparedLegs,
+      };
+      const actionSig = `POST:/api/v1/payments/multi:${JSON.stringify(payload)}`;
+      const idemKey = getOrCreateActionKey('mpay', actionSig);
       setConfirmAction({
         title: lang === 'ar' ? 'تأكيد الدفع المختلط متعدد العملات' : 'Confirm Mixed Multi-Currency Payment',
         desc:
@@ -221,14 +253,12 @@ export function FinanceFxView({
           const res = await authFetch('/api/v1/payments/multi', {
             method: 'POST',
             headers: { 'Idempotency-Key': idemKey },
-            body: JSON.stringify({
-              invoiceId: effectivePayInvoiceId,
-              legs: preparedLegs,
-            }),
+            body: JSON.stringify(payload),
           });
           const d = await res.json();
           if (!res.ok) setMsg({ type: 'err', text: d.error });
           else {
+            clearActionKey(actionSig);
             setSplitLegs([
               { cashAccountId: cashAccounts[0]?.id ?? '', amount: '' },
               { cashAccountId: cashAccounts[1]?.id ?? cashAccounts[0]?.id ?? '', amount: '' },
@@ -310,17 +340,26 @@ export function FinanceFxView({
 
   const handleCreditNote = () => {
     if (!effectiveAdjInvoiceId || !adjAmount.trim() || !adjReason.trim()) return;
+    const payload = {
+      invoiceId: effectiveAdjInvoiceId,
+      amount: adjAmount.trim(),
+      reason: adjReason.trim(),
+    };
+    const actionSig = `POST:/api/v1/credit-notes:${JSON.stringify(payload)}`;
+    const idemKey = getOrCreateActionKey('cn', actionSig);
     setConfirmAction({
       title: lang === 'ar' ? 'إصدار إشعار دائن (تخفيض إيراد)' : 'Issue Credit Note',
       desc: lang === 'ar' ? 'الإشعار الدائن يخفض صافي الإيراد ورصيد الفاتورة دون حركة صندوق نقدي.' : 'Credit notes reduce revenue & balance without cash movement.',
       run: async () => {
         const res = await authFetch('/api/v1/credit-notes', {
           method: 'POST',
-          body: JSON.stringify({ invoiceId: effectiveAdjInvoiceId, amount: adjAmount.trim(), reason: adjReason.trim() }),
+          headers: { 'Idempotency-Key': idemKey },
+          body: JSON.stringify(payload),
         });
         const d = await res.json();
         if (!res.ok) setMsg({ type: 'err', text: d.error });
         else {
+          clearActionKey(actionSig);
           setAdjAmount('');
           setAdjReason('');
           setMsg({ type: 'ok', text: lang === 'ar' ? 'تم إصدار الإشعار الدائن' : 'Credit note issued' });
@@ -331,22 +370,27 @@ export function FinanceFxView({
 
   const handleRefund = () => {
     if (!effectiveAdjInvoiceId || !effectivePayCashAccountId || !adjAmount.trim() || !adjReason.trim()) return;
+    const payload = {
+      invoiceId: effectiveAdjInvoiceId,
+      cashAccountId: effectivePayCashAccountId,
+      amount: adjAmount.trim(),
+      reason: adjReason.trim(),
+    };
+    const actionSig = `POST:/api/v1/refunds:${JSON.stringify(payload)}`;
+    const idemKey = getOrCreateActionKey('ref', actionSig);
     setConfirmAction({
       title: lang === 'ar' ? 'تأكيد استرداد نقدي للمريض' : 'Process Cash Refund',
       desc: lang === 'ar' ? 'الاسترداد النقدي يسحب من رصيد الصندوق المحدد ويُفصل محاسبياً عن الإشعار الدائن.' : 'Refund disburses cash from the selected cash box.',
       run: async () => {
         const res = await authFetch('/api/v1/refunds', {
           method: 'POST',
-          body: JSON.stringify({
-            invoiceId: effectiveAdjInvoiceId,
-            cashAccountId: effectivePayCashAccountId,
-            amount: adjAmount.trim(),
-            reason: adjReason.trim(),
-          }),
+          headers: { 'Idempotency-Key': idemKey },
+          body: JSON.stringify(payload),
         });
         const d = await res.json();
         if (!res.ok) setMsg({ type: 'err', text: d.error });
         else {
+          clearActionKey(actionSig);
           setAdjAmount('');
           setAdjReason('');
           setMsg({ type: 'ok', text: lang === 'ar' ? 'تم تسجيل الاسترداد النقدي' : 'Cash refund processed' });
@@ -357,28 +401,35 @@ export function FinanceFxView({
 
   const handleExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!expDesc.trim() || !effectiveExpAccountId || !expAmount.trim()) return;
+    if (!expDesc.trim() || !effectiveExpAccountId || !expAmount.trim() || inFlightRef.current) return;
+    const payload = {
+      category: expCategory,
+      description: expDesc.trim(),
+      cashAccountId: effectiveExpAccountId,
+      amount: expAmount.trim(),
+    };
+    const actionSig = `POST:/api/v1/expenses:${JSON.stringify(payload)}`;
+    const idemKey = getOrCreateActionKey('exp', actionSig);
+    inFlightRef.current = true;
     setBusy(true);
     setMsg(null);
     try {
       const res = await authFetch('/api/v1/expenses', {
         method: 'POST',
-        body: JSON.stringify({
-          category: expCategory,
-          description: expDesc.trim(),
-          cashAccountId: effectiveExpAccountId,
-          amount: expAmount.trim(),
-        }),
+        headers: { 'Idempotency-Key': idemKey },
+        body: JSON.stringify(payload),
       });
       const d = await res.json();
       if (!res.ok) setMsg({ type: 'err', text: d.error });
       else {
+        clearActionKey(actionSig);
         setExpDesc('');
         setExpAmount('');
         setMsg({ type: 'ok', text: lang === 'ar' ? 'تم قيد المصروف بنجاح' : 'Expense posted' });
         await onRefresh();
       }
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };

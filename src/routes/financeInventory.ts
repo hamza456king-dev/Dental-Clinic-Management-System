@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db, sqlite, withTx } from '../db/index.ts';
@@ -17,6 +18,7 @@ import {
   materialConsumptions,
   materials,
   patientInvoices,
+  patients,
   payments,
   procedureExecutions,
   purchaseInvoiceLines,
@@ -33,6 +35,57 @@ import { addDec, cmpDec, divDec, mulDec, subDec, sumDec } from '../lib/decimal.t
 
 export const financeInventoryRouter = Router();
 financeInventoryRouter.use(requireAuth);
+
+function requireIdempotencyKeyHeader(raw: string | undefined): string | null {
+  const key = (raw ?? '').trim();
+  if (!key || key.length > 128) return null;
+  return key;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
+
+function hashIdempotencyPayload(endpoint: string, payload: unknown): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${endpoint}:${stableStringify(payload)}`)
+    .digest('hex');
+}
+
+function isIdempotencyUniqueError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /UNIQUE constraint failed:\s*idempotency_keys\./i.test(error.message);
+}
+
+async function resolveExistingIdempotencyKey(
+  tx: Parameters<Parameters<typeof withTx>[0]>[0],
+  params: { clinicId: string; key: string; endpoint: string; requestHash: string },
+): Promise<{ statusCode: number; responseBody: unknown } | null> {
+  const [existing] = await tx
+    .select()
+    .from(idempotencyKeys)
+    .where(and(eq(idempotencyKeys.clinicId, params.clinicId), eq(idempotencyKeys.key, params.key)))
+    .limit(1);
+  if (!existing) return null;
+  if (
+    existing.endpoint !== params.endpoint ||
+    (existing.requestHash !== null && existing.requestHash !== params.requestHash)
+  ) {
+    throw new Error('IDEMPOTENCY_CONFLICT:مفتاح عدم التكرار (Idempotency-Key) مستخدم مسبقاً لطلب مختلف');
+  }
+  return { statusCode: existing.statusCode, responseBody: existing.responseBody };
+}
 
 // ---------------------------------------------------------------------------
 // 1. INVENTORY, SUPPLIERS, PURCHASING, GOODS RECEIPTS & FEFO LOTS
@@ -193,6 +246,26 @@ financeInventoryRouter.post('/purchase-invoices', requirePermission('purchasing:
     }
 
     const result = await withTx(async (tx) => {
+      const [sup] = await tx
+        .select({ id: suppliers.id })
+        .from(suppliers)
+        .where(and(eq(suppliers.id, supplierId), eq(suppliers.clinicId, clinicId)))
+        .limit(1);
+      if (!sup) {
+        throw new Error('NOT_FOUND:Supplier not found');
+      }
+
+      for (const l of lines) {
+        const [mat] = await tx
+          .select({ id: materials.id })
+          .from(materials)
+          .where(and(eq(materials.id, l.materialId), eq(materials.clinicId, clinicId)))
+          .limit(1);
+        if (!mat) {
+          throw new Error(`NOT_FOUND:Material not found: ${l.materialId}`);
+        }
+      }
+
       const fx = await captureFxSnapshot(tx, clinicId, currencyCode || 'USD', 'USD');
       if (!fx) {
         throw new Error(`MISSING_FX: لا يوجد سعر صرف نشط للعملة ${currencyCode}`);
@@ -282,6 +355,10 @@ financeInventoryRouter.post('/purchase-invoices', requirePermission('purchasing:
 
     res.status(201).json(result);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Create purchase invoice failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to create purchase invoice.' });
   }
@@ -308,14 +385,24 @@ financeInventoryRouter.post(
           .where(and(eq(goodsReceipts.id, receiptId), eq(goodsReceipts.clinicId, clinicId)))
           .limit(1);
 
-        if (!gr) throw new Error('Goods receipt not found');
+        if (!gr) throw new Error('NOT_FOUND:Goods receipt not found');
         if (gr.status === 'approved') throw new Error('Goods receipt is already approved');
 
-        const [po] = await tx.select().from(purchaseInvoices).where(eq(purchaseInvoices.id, gr.purchaseInvoiceId)).limit(1);
+        const [po] = await tx
+          .select()
+          .from(purchaseInvoices)
+          .where(and(eq(purchaseInvoices.id, gr.purchaseInvoiceId), eq(purchaseInvoices.clinicId, clinicId)))
+          .limit(1);
+        if (!po) throw new Error('NOT_FOUND:Purchase invoice not found');
         const lines = await tx
           .select()
           .from(purchaseInvoiceLines)
-          .where(eq(purchaseInvoiceLines.purchaseInvoiceId, po.id));
+          .where(
+            and(
+              eq(purchaseInvoiceLines.purchaseInvoiceId, po.id),
+              eq(purchaseInvoiceLines.clinicId, clinicId),
+            ),
+          );
 
         const fx = await captureFxSnapshot(tx, clinicId, po.currencyCode, 'USD');
         if (!fx) throw new Error('Missing FX rate for goods receipt');
@@ -397,6 +484,10 @@ financeInventoryRouter.post(
 
       res.json({ lots: createdLots });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Approve goods receipt failed:', error);
       res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to approve goods receipt.' });
     }
@@ -427,7 +518,7 @@ financeInventoryRouter.post(
           .from(lots)
           .where(and(eq(lots.id, lotId), eq(lots.clinicId, clinicId)))
           .limit(1);
-        if (!lot) throw new Error('Lot not found');
+        if (!lot) throw new Error('NOT_FOUND:Lot not found');
 
         const isOut = movementType !== 'adjustment_in';
         if (isOut && cmpDec(lot.remainingBaseQty, quantityBase) < 0) {
@@ -473,6 +564,10 @@ financeInventoryRouter.post(
 
       res.status(201).json({ movement });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Stock adjustment failed:', error);
       res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to record stock movement.' });
     }
@@ -517,7 +612,7 @@ financeInventoryRouter.post(
             }
           | undefined;
 
-        if (!lot) throw new Error('Lot not found');
+        if (!lot) throw new Error('NOT_FOUND:Lot not found');
 
         const newQty = addDec(lot.remaining_base_qty, quantityBase, 4);
         if (cmpDec(newQty, lot.initial_base_qty) > 0) {
@@ -562,6 +657,10 @@ financeInventoryRouter.post(
 
       res.status(201).json({ movement });
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
       console.error('Stock partial return failed:', error);
       res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to return stock to lot.' });
     }
@@ -657,21 +756,63 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
     }
 
     const invoice = await withTx(async (tx) => {
+      const [pat] = await tx
+        .select({ id: patients.id })
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!pat) throw new Error('NOT_FOUND:Patient not found');
+
+      // V1: reject duplicate executionIds in the same invoice request
+      const uniqueExecutionIds = [...new Set(executionIds)];
+      if (uniqueExecutionIds.length !== executionIds.length) {
+        throw new Error('VALIDATION:Duplicate executionIds are not allowed in an invoice');
+      }
+
       const execs = [];
-      for (const eid of executionIds) {
+      for (const eid of uniqueExecutionIds) {
         const [ex] = await tx
           .select()
           .from(procedureExecutions)
           .where(and(eq(procedureExecutions.id, eid), eq(procedureExecutions.clinicId, clinicId)))
           .limit(1);
-        if (!ex) throw new Error(`Execution not found: ${eid}`);
+        if (!ex) throw new Error(`NOT_FOUND:Execution not found: ${eid}`);
+        // V3: execution must belong to the invoice patient
+        if (ex.patientId !== patientId) {
+          throw new Error('NOT_FOUND:Execution does not belong to this patient');
+        }
+        // Reject already invoiced or non-approved executions
         if (ex.status !== 'approved') {
-          throw new Error(`يُمنع إصدار فاتورة لإجراء غير معتمد من الطبيب (${eid})`);
+          throw new Error(`CONFLICT:يُمنع إصدار فاتورة لإجراء غير معتمد أو مفوتر مسبقاً (${eid})`);
+        }
+        // Double-check no active invoice line already references this execution
+        const existingActiveLine = sqlite
+          .prepare(
+            `SELECT il.id
+             FROM invoice_lines il
+             JOIN patient_invoices pi ON pi.id = il.invoice_id
+             WHERE il.clinic_id = ?
+               AND il.execution_id = ?
+               AND pi.status NOT IN ('cancelled', 'void')
+             LIMIT 1`,
+          )
+          .get(clinicId, eid) as { id: string } | undefined;
+        if (existingActiveLine) {
+          throw new Error(`CONFLICT:هذا الإجراء مرتبط بفاتورة فعالة مسبقاً (${eid})`);
         }
         execs.push(ex);
       }
 
       const invCurrency = currencyCode || execs[0].currencyCode || 'USD';
+      // Reject mixed currencies unless explicitly converted
+      for (const ex of execs) {
+        if (ex.currencyCode !== invCurrency) {
+          throw new Error(
+            `VALIDATION:لا يمكن دمج إجراءات بعملات مختلفة (${ex.currencyCode} != ${invCurrency}) دون تحويل صرف صريح`,
+          );
+        }
+      }
+
       const fx = await captureFxSnapshot(tx, clinicId, invCurrency, 'USD');
       if (!fx) throw new Error(`Missing FX rate for ${invCurrency}`);
 
@@ -680,6 +821,14 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
         4,
       );
       const disc = discountAmount || '0.0000';
+      // V2: enforce 0 <= discount <= subtotal
+      if (cmpDec(disc, '0') < 0) {
+        throw new Error('VALIDATION:قيمة الخصم لا يمكن أن تكون سالبة');
+      }
+      if (cmpDec(disc, subtotal) > 0) {
+        throw new Error('VALIDATION:قيمة الخصم لا يمكن أن تتجاوز المجموع الفرعي للفاتورة');
+      }
+
       const totalAmount = subDec(subtotal, disc, 4);
       const reportingTotal = mulDec(totalAmount, fx.rate, 4);
 
@@ -739,6 +888,18 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
 
     res.status(201).json({ invoice });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('CONFLICT:')) {
+      res.status(409).json({ error: error.message.replace('CONFLICT:', '') });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('VALIDATION:')) {
+      res.status(400).json({ error: error.message.replace('VALIDATION:', '') });
+      return;
+    }
     console.error('Issue invoice failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to issue invoice.' });
   }
@@ -748,7 +909,12 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
 financeInventoryRouter.post('/payments', requirePermission('finance:payment'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
-    const idempotencyKey = req.header('Idempotency-Key') || `pay-${Date.now()}-${Math.random()}`;
+    const endpoint = '/api/v1/payments';
+    const idempotencyKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Idempotency-Key header is required (1-128 characters).' });
+      return;
+    }
     const { invoiceId, cashAccountId, amount, paymentMethod, referenceNote } = req.body as {
       invoiceId: string;
       cashAccountId: string;
@@ -762,31 +928,43 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
       return;
     }
 
-    const [existingKey] = await db
-      .select()
-      .from(idempotencyKeys)
-      .where(and(eq(idempotencyKeys.clinicId, clinicId), eq(idempotencyKeys.key, idempotencyKey)))
-      .limit(1);
+    const requestHash = hashIdempotencyPayload(endpoint, {
+      invoiceId,
+      cashAccountId,
+      amount,
+      paymentMethod: paymentMethod || 'cash',
+      referenceNote: referenceNote || null,
+    });
 
-    if (existingKey) {
-      res.status(existingKey.statusCode).json(existingKey.responseBody);
-      return;
-    }
+    const outcome = await withTx(async (tx) => {
+      const replay = await resolveExistingIdempotencyKey(tx, {
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+      });
+      if (replay) return replay;
 
-    const result = await withTx(async (tx) => {
       const [inv] = await tx
         .select()
         .from(patientInvoices)
         .where(and(eq(patientInvoices.id, invoiceId), eq(patientInvoices.clinicId, clinicId)))
         .limit(1);
-      if (!inv) throw new Error('Invoice not found');
+      if (!inv) throw new Error('NOT_FOUND:Invoice not found');
+      // V5: reject payments on cancelled, void, or already paid invoices
+      if (inv.status === 'cancelled' || inv.status === 'void') {
+        throw new Error('CONFLICT:لا يمكن تسجيل دفعة على فاتورة ملغاة');
+      }
+      if (inv.status === 'paid' || cmpDec(inv.balanceDue, '0') <= 0) {
+        throw new Error('CONFLICT:هذه الفاتورة مدفوعة بالكامل مسبقاً');
+      }
 
       const [account] = await tx
         .select()
         .from(cashAccounts)
         .where(and(eq(cashAccounts.id, cashAccountId), eq(cashAccounts.clinicId, clinicId)))
         .limit(1);
-      if (!account) throw new Error('Cash account not found');
+      if (!account) throw new Error('NOT_FOUND:Cash account not found');
 
       const fx = await captureFxSnapshot(tx, clinicId, account.currencyCode, 'USD');
       if (!fx) throw new Error(`Missing FX rate for ${account.currencyCode}`);
@@ -866,16 +1044,29 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
       await tx.insert(idempotencyKeys).values({
         clinicId,
         key: idempotencyKey,
-        endpoint: '/api/v1/payments',
+        endpoint,
+        requestHash,
         statusCode: 201,
         responseBody: body,
       });
 
-      return body;
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json(result);
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    if (error instanceof Error && (error.message.startsWith('CONFLICT:') || error.message.startsWith('IDEMPOTENCY_CONFLICT:'))) {
+      res.status(409).json({ error: error.message.replace(/^[A-Z_]+:/, '') });
+      return;
+    }
+    if (isIdempotencyUniqueError(error)) {
+      res.status(409).json({ error: 'Duplicate Idempotency-Key conflict. Please retry.' });
+      return;
+    }
     console.error('Record payment failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to record payment.' });
   }
@@ -885,7 +1076,12 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
 financeInventoryRouter.post('/payments/multi', requirePermission('finance:payment'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
-    const idempotencyKey = req.header('Idempotency-Key') || `mpay-${Date.now()}-${Math.random()}`;
+    const endpoint = '/api/v1/payments/multi';
+    const idempotencyKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Idempotency-Key header is required (1-128 characters).' });
+      return;
+    }
     const { invoiceId, legs } = req.body as {
       invoiceId: string;
       legs: Array<{
@@ -901,24 +1097,38 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
       return;
     }
 
-    const [existingKey] = await db
-      .select()
-      .from(idempotencyKeys)
-      .where(and(eq(idempotencyKeys.clinicId, clinicId), eq(idempotencyKeys.key, idempotencyKey)))
-      .limit(1);
+    const requestHash = hashIdempotencyPayload(endpoint, {
+      invoiceId,
+      legs: legs.map((leg) => ({
+        cashAccountId: leg.cashAccountId,
+        amount: leg.amount,
+        paymentMethod: leg.paymentMethod || 'cash',
+        referenceNote: leg.referenceNote || 'Multi-currency split leg',
+      })),
+    });
 
-    if (existingKey) {
-      res.status(existingKey.statusCode).json(existingKey.responseBody);
-      return;
-    }
+    const outcome = await withTx(async (tx) => {
+      const replay = await resolveExistingIdempotencyKey(tx, {
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+      });
+      if (replay) return replay;
 
-    const result = await withTx(async (tx) => {
       const [inv] = await tx
         .select()
         .from(patientInvoices)
         .where(and(eq(patientInvoices.id, invoiceId), eq(patientInvoices.clinicId, clinicId)))
         .limit(1);
-      if (!inv) throw new Error('Invoice not found');
+      if (!inv) throw new Error('NOT_FOUND:Invoice not found');
+      // V5: reject split payments on cancelled, void, or already paid invoices
+      if (inv.status === 'cancelled' || inv.status === 'void') {
+        throw new Error('CONFLICT:لا يمكن تسجيل دفعة على فاتورة ملغاة');
+      }
+      if (inv.status === 'paid' || cmpDec(inv.balanceDue, '0') <= 0) {
+        throw new Error('CONFLICT:هذه الفاتورة مدفوعة بالكامل مسبقاً');
+      }
 
       let totalCreditToInvoice = '0.0000';
       const createdPayments = [];
@@ -932,7 +1142,7 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
           .from(cashAccounts)
           .where(and(eq(cashAccounts.id, leg.cashAccountId), eq(cashAccounts.clinicId, clinicId)))
           .limit(1);
-        if (!account) throw new Error(`Cash account not found: ${leg.cashAccountId}`);
+        if (!account) throw new Error(`NOT_FOUND:Cash account not found: ${leg.cashAccountId}`);
 
         const fx = await captureFxSnapshot(tx, clinicId, account.currencyCode, 'USD');
         if (!fx) throw new Error(`Missing FX rate for ${account.currencyCode}`);
@@ -1014,16 +1224,29 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
       await tx.insert(idempotencyKeys).values({
         clinicId,
         key: idempotencyKey,
-        endpoint: '/api/v1/payments/multi',
+        endpoint,
+        requestHash,
         statusCode: 201,
         responseBody: body,
       });
 
-      return body;
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json(result);
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    if (error instanceof Error && (error.message.startsWith('CONFLICT:') || error.message.startsWith('IDEMPOTENCY_CONFLICT:'))) {
+      res.status(409).json({ error: error.message.replace(/^[A-Z_]+:/, '') });
+      return;
+    }
+    if (isIdempotencyUniqueError(error)) {
+      res.status(409).json({ error: 'Duplicate Idempotency-Key conflict. Please retry.' });
+      return;
+    }
     console.error('Multi payment failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to record split payment.' });
   }
@@ -1033,19 +1256,45 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
 financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    const endpoint = '/api/v1/credit-notes';
+    const idempotencyKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Idempotency-Key header is required (1-128 characters).' });
+      return;
+    }
     const { invoiceId, amount, reason } = req.body as { invoiceId: string; amount: string; reason: string };
     if (!invoiceId || !amount || !reason?.trim() || cmpDec(amount, '0') <= 0) {
       res.status(400).json({ error: 'invoiceId, positive amount, and reason are required' });
       return;
     }
 
-    const cn = await withTx(async (tx) => {
+    const requestHash = hashIdempotencyPayload(endpoint, {
+      invoiceId,
+      amount,
+      reason: reason.trim(),
+    });
+
+    const outcome = await withTx(async (tx) => {
+      const replay = await resolveExistingIdempotencyKey(tx, {
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+      });
+      if (replay) return replay;
+
       const [inv] = await tx
         .select()
         .from(patientInvoices)
         .where(and(eq(patientInvoices.id, invoiceId), eq(patientInvoices.clinicId, clinicId)))
         .limit(1);
-      if (!inv) throw new Error('Invoice not found');
+      if (!inv) throw new Error('NOT_FOUND:Invoice not found');
+      if (inv.status === 'cancelled' || inv.status === 'void') {
+        throw new Error('CONFLICT:لا يمكن إصدار إشعار دائن على فاتورة ملغاة');
+      }
+      if (cmpDec(amount, inv.balanceDue) > 0) {
+        throw new Error(`VALIDATION:قيمة الإشعار الدائن (${amount}) تتجاوز الرصيد المتبقي (${inv.balanceDue})`);
+      }
 
       const fx = await captureFxSnapshot(tx, clinicId, inv.currencyCode, 'USD');
       if (!fx) throw new Error('Missing FX rate');
@@ -1094,11 +1343,37 @@ financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'
         reason,
       });
 
-      return created;
+      const body = { creditNote: created };
+      await tx.insert(idempotencyKeys).values({
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+        statusCode: 201,
+        responseBody: body,
+      });
+
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json({ creditNote: cn });
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    if (error instanceof Error && (error.message.startsWith('CONFLICT:') || error.message.startsWith('IDEMPOTENCY_CONFLICT:'))) {
+      res.status(409).json({ error: error.message.replace(/^[A-Z_]+:/, '') });
+      return;
+    }
+    if (isIdempotencyUniqueError(error)) {
+      res.status(409).json({ error: 'Duplicate Idempotency-Key conflict. Please retry.' });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('VALIDATION:')) {
+      res.status(400).json({ error: error.message.replace('VALIDATION:', '') });
+      return;
+    }
     console.error('Credit note failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to issue credit note.' });
   }
@@ -1108,6 +1383,12 @@ financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'
 financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    const endpoint = '/api/v1/refunds';
+    const idempotencyKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Idempotency-Key header is required (1-128 characters).' });
+      return;
+    }
     const { invoiceId, cashAccountId, amount, reason } = req.body as {
       invoiceId: string;
       cashAccountId: string;
@@ -1120,23 +1401,78 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
       return;
     }
 
-    const refund = await withTx(async (tx) => {
+    const requestHash = hashIdempotencyPayload(endpoint, {
+      invoiceId,
+      cashAccountId,
+      amount,
+      reason: reason.trim(),
+    });
+
+    const outcome = await withTx(async (tx) => {
+      const replay = await resolveExistingIdempotencyKey(tx, {
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+      });
+      if (replay) return replay;
+
       const [inv] = await tx
         .select()
         .from(patientInvoices)
         .where(and(eq(patientInvoices.id, invoiceId), eq(patientInvoices.clinicId, clinicId)))
         .limit(1);
-      if (!inv) throw new Error('Invoice not found');
+      if (!inv) throw new Error('NOT_FOUND:Invoice not found');
+      if (inv.status === 'cancelled' || inv.status === 'void') {
+        throw new Error('CONFLICT:لا يمكن إجراء استرداد على فاتورة ملغاة');
+      }
 
       const [account] = await tx
         .select()
         .from(cashAccounts)
         .where(and(eq(cashAccounts.id, cashAccountId), eq(cashAccounts.clinicId, clinicId)))
         .limit(1);
-      if (!account) throw new Error('Cash account not found');
+      if (!account) throw new Error('NOT_FOUND:Cash account not found');
+
+      // V4: matching currency required
+      if (account.currencyCode !== inv.currencyCode) {
+        throw new Error(
+          `VALIDATION:عملة الصندوق (${account.currencyCode}) لا تطابق عملة الفاتورة (${inv.currencyCode})`,
+        );
+      }
+
+      // V4: compute net refundable from recorded payments minus previous refunds (and cap by invoice paidAmount)
+      const invPayments = await tx
+        .select({ amount: payments.amount, currencyCode: payments.currencyCode })
+        .from(payments)
+        .where(and(eq(payments.clinicId, clinicId), eq(payments.invoiceId, inv.id)));
+      const invRefunds = await tx
+        .select({ amount: refunds.amount })
+        .from(refunds)
+        .where(and(eq(refunds.clinicId, clinicId), eq(refunds.invoiceId, inv.id)));
+
+      const totalPaidLedger = sumDec(
+        invPayments.filter((p) => p.currencyCode === inv.currencyCode).map((p) => p.amount),
+        4,
+      );
+      const totalRefundedSoFar = sumDec(
+        invRefunds.map((r) => r.amount),
+        4,
+      );
+      const refundableByLedger = subDec(totalPaidLedger, totalRefundedSoFar, 4);
+      const maxRefundable =
+        invPayments.every((p) => p.currencyCode === inv.currencyCode) && cmpDec(refundableByLedger, inv.paidAmount) < 0
+          ? refundableByLedger
+          : inv.paidAmount;
+
+      if (cmpDec(maxRefundable, '0') <= 0 || cmpDec(amount, maxRefundable) > 0) {
+        throw new Error(
+          `VALIDATION:مبلغ الاسترداد (${amount}) يتجاوز المبلغ القابل للاسترداد (${cmpDec(maxRefundable, '0') < 0 ? '0.0000' : maxRefundable} ${inv.currencyCode})`,
+        );
+      }
 
       if (cmpDec(account.currentBalance, amount) < 0) {
-        throw new Error('رصيد الصندوق غير كافٍ لإجراء الاسترداد النقدي');
+        throw new Error('VALIDATION:رصيد الصندوق غير كافٍ لإجراء الاسترداد النقدي');
       }
 
       const fx = await captureFxSnapshot(tx, clinicId, account.currencyCode, 'USD');
@@ -1164,6 +1500,20 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
         .set({ currentBalance: subDec(account.currentBalance, amount, 4) })
         .where(eq(cashAccounts.id, account.id));
 
+      // V4: update invoice paidAmount, balanceDue, and status atomically
+      const newPaidAmount = subDec(inv.paidAmount, amount, 4);
+      const newBalanceDue = addDec(inv.balanceDue, amount, 4);
+      const newStatus = cmpDec(newPaidAmount, '0') <= 0 ? 'issued' : 'partially_paid';
+      const [updatedInv] = await tx
+        .update(patientInvoices)
+        .set({
+          paidAmount: cmpDec(newPaidAmount, '0') < 0 ? '0.0000' : newPaidAmount,
+          balanceDue: newBalanceDue,
+          status: newStatus,
+        })
+        .where(and(eq(patientInvoices.id, inv.id), eq(patientInvoices.clinicId, clinicId)))
+        .returning();
+
       await tx.insert(cashLedgerEntries).values({
         clinicId,
         cashAccountId: account.id,
@@ -1184,15 +1534,41 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
         action: 'REFUND_PROCESSED',
         entityType: 'refund',
         entityId: created.id,
-        afterState: created,
+        afterState: { refund: created, invoice: updatedInv },
         reason,
       });
 
-      return created;
+      const body = { refund: created, invoice: updatedInv };
+      await tx.insert(idempotencyKeys).values({
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+        statusCode: 201,
+        responseBody: body,
+      });
+
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json({ refund });
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    if (error instanceof Error && (error.message.startsWith('CONFLICT:') || error.message.startsWith('IDEMPOTENCY_CONFLICT:'))) {
+      res.status(409).json({ error: error.message.replace(/^[A-Z_]+:/, '') });
+      return;
+    }
+    if (isIdempotencyUniqueError(error)) {
+      res.status(409).json({ error: 'Duplicate Idempotency-Key conflict. Please retry.' });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('VALIDATION:')) {
+      res.status(400).json({ error: error.message.replace('VALIDATION:', '') });
+      return;
+    }
     console.error('Refund failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to process refund.' });
   }
@@ -1202,19 +1578,41 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
 financeInventoryRouter.post('/expenses', requirePermission('finance:payment'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    const endpoint = '/api/v1/expenses';
+    const idempotencyKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'Idempotency-Key header is required (1-128 characters).' });
+      return;
+    }
     const { category, description, cashAccountId, amount, expenseDate } = req.body as Record<string, string>;
     if (!category || !description || !cashAccountId || !amount || cmpDec(amount, '0') <= 0) {
       res.status(400).json({ error: 'All expense fields and positive amount are required' });
       return;
     }
 
-    const expense = await withTx(async (tx) => {
+    const requestHash = hashIdempotencyPayload(endpoint, {
+      category,
+      description,
+      cashAccountId,
+      amount,
+      expenseDate: expenseDate || null,
+    });
+
+    const outcome = await withTx(async (tx) => {
+      const replay = await resolveExistingIdempotencyKey(tx, {
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+      });
+      if (replay) return replay;
+
       const [account] = await tx
         .select()
         .from(cashAccounts)
         .where(and(eq(cashAccounts.id, cashAccountId), eq(cashAccounts.clinicId, clinicId)))
         .limit(1);
-      if (!account) throw new Error('Cash account not found');
+      if (!account) throw new Error('NOT_FOUND:Cash account not found');
 
       if (cmpDec(account.currentBalance, amount) < 0) {
         throw new Error('رصيد الصندوق المختار غير كافٍ لتغطية المصروف');
@@ -1260,11 +1658,33 @@ financeInventoryRouter.post('/expenses', requirePermission('finance:payment'), a
         description: `Expense (${category}): ${description}`,
       });
 
-      return created;
+      const body = { expense: created };
+      await tx.insert(idempotencyKeys).values({
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+        statusCode: 201,
+        responseBody: body,
+      });
+
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json({ expense });
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    if (error instanceof Error && (error.message.startsWith('CONFLICT:') || error.message.startsWith('IDEMPOTENCY_CONFLICT:'))) {
+      res.status(409).json({ error: error.message.replace(/^[A-Z_]+:/, '') });
+      return;
+    }
+    if (isIdempotencyUniqueError(error)) {
+      res.status(409).json({ error: 'Duplicate Idempotency-Key conflict. Please retry.' });
+      return;
+    }
     console.error('Create expense failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to record expense.' });
   }
@@ -1369,7 +1789,7 @@ financeInventoryRouter.post('/cash-closings', requirePermission('finance:payment
         .from(cashAccounts)
         .where(and(eq(cashAccounts.id, cashAccountId), eq(cashAccounts.clinicId, clinicId)))
         .limit(1);
-      if (!account) throw new Error('Cash account not found');
+      if (!account) throw new Error('NOT_FOUND:Cash account not found');
 
       const dayEntries = sqlite
         .prepare(
@@ -1437,6 +1857,10 @@ financeInventoryRouter.post('/cash-closings', requirePermission('finance:payment
 
     res.status(201).json({ closing });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Submit cash closing failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message.replace(/^[A-Z_]+:/, '') : 'Failed to submit cash shift closing.' });
   }
@@ -1453,7 +1877,7 @@ financeInventoryRouter.post('/cash-closings/:id/approve', requirePermission('fin
         .from(cashShiftClosings)
         .where(and(eq(cashShiftClosings.id, closingId), eq(cashShiftClosings.clinicId, clinicId)))
         .limit(1);
-      if (!existing) throw new Error('Cash closing record not found');
+      if (!existing) throw new Error('NOT_FOUND:Cash closing record not found');
       if (existing.status === 'approved') throw new Error('Cash closing is already approved');
 
       const [approved] = await tx
@@ -1482,6 +1906,10 @@ financeInventoryRouter.post('/cash-closings/:id/approve', requirePermission('fin
 
     res.json({ closing: updated });
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
     console.error('Approve cash closing failed:', error);
     res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to approve cash closing.' });
   }

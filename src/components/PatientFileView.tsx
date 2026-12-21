@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ArrowLeft,
@@ -42,8 +42,12 @@ import type {
   ToothFinding,
   ToothHistoryEvent,
 } from '../types/clinic.ts';
-import { DentalOdontogram3D } from './DentalOdontogram3D.tsx';
+import { ErrorBoundary } from './ErrorBoundary.tsx';
 import { apiFetch, apiJson } from '../lib/api.ts';
+
+const DentalOdontogram3D = lazy(() =>
+  import('./DentalOdontogram3D.tsx').then((m) => ({ default: m.DentalOdontogram3D })),
+);
 
 type FileTab =
   | 'overview'
@@ -521,22 +525,39 @@ export function PatientFileView({
 
       {/* TAB 2: 3D DENTAL CHART */}
       {activeTab === 'chart' && (
-        <DentalOdontogram3D
+        <ErrorBoundary
+          compact
           lang={lang}
-          patientId={patientId}
-          findings={data.toothFindings}
-          historyEvents={data.toothHistoryEvents}
-          executions={data.procedureExecutions}
-          templates={data.templates}
-          defaultMode={user.preferences?.odontogramMode || '3d'}
-          defaultScheme={user.preferences?.toothScheme || 'FDI'}
-          onModeChange={(mode) => {
-            apiJson('/auth/preferences', 'PATCH', { odontogramMode: mode }).catch(() => {});
-          }}
-          onSaveSimpleTooth={handleSaveSimpleTooth}
-          onProcedureAdded={loadFile}
-          onToast={onToast}
-        />
+          fallbackTitle="تعذّر تحميل المخطط السني ثلاثي الأبعاد"
+          fallbackTitleEn="Failed to load 3D Dental Chart"
+          fallbackMessage="قد يكون WebGL غير مدعوم أو حدث خطأ أثناء العرض. بقية ملف المريض وتبويبات العيادة تعمل بشكل طبيعي."
+          fallbackMessageEn="WebGL may be unavailable or a rendering error occurred. The rest of the patient file continues working normally."
+        >
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-10 text-center text-xs text-[var(--color-text-muted)]">
+                {isAr ? 'جارٍ تحميل المخطط السني ثلاثي الأبعاد...' : 'Loading 3D dental chart...'}
+              </div>
+            }
+          >
+            <DentalOdontogram3D
+              lang={lang}
+              patientId={patientId}
+              findings={data.toothFindings}
+              historyEvents={data.toothHistoryEvents}
+              executions={data.procedureExecutions}
+              templates={data.templates}
+              defaultMode={user.preferences?.odontogramMode || '3d'}
+              defaultScheme={user.preferences?.toothScheme || 'FDI'}
+              onModeChange={(mode) => {
+                apiJson('/auth/preferences', 'PATCH', { odontogramMode: mode }).catch(() => {});
+              }}
+              onSaveSimpleTooth={handleSaveSimpleTooth}
+              onProcedureAdded={loadFile}
+              onToast={onToast}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* TAB 3: TIMELINE */}

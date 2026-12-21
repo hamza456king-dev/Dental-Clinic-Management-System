@@ -129,27 +129,29 @@ export async function listBackups() {
   return files;
 }
 
-export async function restoreDatabaseFromBackup(filename: string): Promise<{
-  ok: boolean;
-  preRestoreBackup: string;
-  restoredFrom: string;
-}> {
+export function verifyBackupFile(filename: string): {
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  checksumVerified: boolean;
+  integrityOk: boolean;
+} {
   const sourcePath = safeBackupPath(filename);
   if (!fs.existsSync(sourcePath)) {
     throw new Error('BACKUP_NOT_FOUND');
   }
 
-  // Verify checksum sidecar if available
   const sidecarPath = `${sourcePath}.sha256`;
   const actualHash = computeFileSha256(sourcePath);
+  let checksumVerified = false;
   if (fs.existsSync(sidecarPath)) {
     const expectedHash = fs.readFileSync(sidecarPath, 'utf8').trim().split(/\s+/)[0];
     if (expectedHash && expectedHash !== actualHash) {
       throw new Error('BACKUP_CHECKSUM_MISMATCH');
     }
+    checksumVerified = Boolean(expectedHash && expectedHash === actualHash);
   }
 
-  // Verify SQLite structural integrity before touching the live DB
   const checkConn = new Database(sourcePath, { readonly: true });
   let integrityOk = false;
   try {
@@ -160,6 +162,24 @@ export async function restoreDatabaseFromBackup(filename: string): Promise<{
   if (!integrityOk) {
     throw new Error('BACKUP_INTEGRITY_CHECK_FAILED');
   }
+
+  const stat = fs.statSync(sourcePath);
+  return {
+    filename: path.basename(sourcePath),
+    sizeBytes: stat.size,
+    sha256: actualHash,
+    checksumVerified,
+    integrityOk,
+  };
+}
+
+export async function restoreDatabaseFromBackup(filename: string): Promise<{
+  ok: boolean;
+  preRestoreBackup: string;
+  restoredFrom: string;
+}> {
+  const sourcePath = safeBackupPath(filename);
+  verifyBackupFile(filename);
 
   // Take safety snapshot of current live database before overwriting
   const safety = await createDatabaseBackup('pre_restore');

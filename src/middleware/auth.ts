@@ -102,7 +102,15 @@ export interface AuthRequest extends Request {
 }
 
 export function getPermissionsForRole(role: string): string[] {
-  return ROLE_PERMISSIONS[(role as ClinicRole) || 'dentist'] || [];
+  if (!role || !Object.prototype.hasOwnProperty.call(ROLE_PERMISSIONS, role)) {
+    return [];
+  }
+  return ROLE_PERMISSIONS[role as ClinicRole];
+}
+
+export function hasPermission(req: AuthRequest, permission: string): boolean {
+  if (!req.clinicId || !req.clinicUser) return false;
+  return Boolean(req.permissions?.includes(permission));
 }
 
 function extractToken(req: Request): { token: string | null; fromCookie: boolean } {
@@ -188,6 +196,11 @@ export const requireAuth = async (
       return;
     }
 
+    if (payload.cid !== user.clinicId) {
+      res.status(401).json({ error: 'Unauthorized: Session clinic mismatch' });
+      return;
+    }
+
     const [clinic] = await db.select().from(clinics).where(eq(clinics.id, user.clinicId)).limit(1);
     if (!clinic) {
       res.status(412).json({ error: 'CLINIC_NOT_INITIALIZED', needsSetup: true });
@@ -225,10 +238,29 @@ export const requireAuth = async (
 
 export function requirePermission(permission: string) {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
-    const perms = req.permissions || [];
-    if (!perms.includes(permission)) {
+    if (!req.clinicId || !req.clinicUser) {
+      res.status(401).json({ error: 'Unauthorized: Missing session context' });
+      return;
+    }
+    if (!hasPermission(req, permission)) {
       res.status(403).json({
         error: `Forbidden: Missing required permission (${permission})`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+export function requireAnyPermission(...permissions: string[]) {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.clinicId || !req.clinicUser) {
+      res.status(401).json({ error: 'Unauthorized: Missing session context' });
+      return;
+    }
+    if (permissions.length === 0 || !permissions.some((p) => hasPermission(req, p))) {
+      res.status(403).json({
+        error: `Forbidden: Missing required permission (${permissions.join(' | ')})`,
       });
       return;
     }
