@@ -1,0 +1,28 @@
+appId: com.dentalclinicos.desktop
+productName: Dental Clinic OS
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - package.json
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: DentalClinicOS-Setup-${version}.exe
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+mac:
+  target:
+    - dmg
+  category: public.app-category.medical
+  artifactName: DentalClinicOS-${version}.dmg
+linux:
+  target:
+    - AppImage
+  category: Office

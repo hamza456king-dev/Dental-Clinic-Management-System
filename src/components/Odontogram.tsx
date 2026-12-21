@@ -1,0 +1,333 @@
+import { useState } from 'react';
+import { Check, CheckCircle2, Clock } from 'lucide-react';
+import type {
+  Lang,
+  ProcedureExecution,
+  ProcedureTemplate,
+  ToothFinding,
+  TreatmentPlanItem,
+} from '../types/clinic.ts';
+import { formatMoney, t } from '../i18n/translations.ts';
+
+interface OdontogramProps {
+  lang: Lang;
+  findings: ToothFinding[];
+  plannedItems?: TreatmentPlanItem[];
+  executions?: ProcedureExecution[];
+  templates?: ProcedureTemplate[];
+  onSaveTooth: (payload: {
+    toothNumber: string;
+    condition: string;
+    surfaces: string[];
+    notes: string;
+    dentitionType: 'permanent' | 'primary';
+  }) => Promise<void>;
+}
+
+const PERMANENT_UPPER = ['18', '17', '16', '15', '14', '13', '12', '11', '21', '22', '23', '24', '25', '26', '27', '28'];
+const PERMANENT_LOWER = ['48', '47', '46', '45', '44', '43', '42', '41', '31', '32', '33', '34', '35', '36', '37', '38'];
+const PRIMARY_UPPER = ['55', '54', '53', '52', '51', '61', '62', '63', '64', '65'];
+const PRIMARY_LOWER = ['85', '84', '83', '82', '81', '71', '72', '73', '74', '75'];
+
+const CONDITIONS = [
+  { code: 'healthy', ar: 'سليم', en: 'Healthy', fill: 'bg-white border-[#DCEAF3] text-[#142D4E]' },
+  { code: 'caries', ar: 'نخر', en: 'Caries', fill: 'bg-red-50 border-red-300 text-red-800' },
+  { code: 'filled', ar: 'حشوة', en: 'Filled', fill: 'bg-[#EBF6FD] border-[#1686D9]/50 text-[#142D4E]' },
+  { code: 'crown', ar: 'تاج', en: 'Crown', fill: 'bg-amber-50 border-amber-300 text-amber-800' },
+  { code: 'root_canal', ar: 'معالجة لبية', en: 'Root Canal', fill: 'bg-purple-50 border-purple-300 text-purple-800' },
+  { code: 'implant', ar: 'زرعة', en: 'Implant', fill: 'bg-cyan-50 border-[#35B6D2] text-[#142D4E]' },
+  { code: 'missing', ar: 'مفقود', en: 'Missing', fill: 'bg-slate-200 border-slate-300 text-slate-600' },
+  { code: 'fracture', ar: 'كسر', en: 'Fracture', fill: 'bg-orange-50 border-orange-300 text-orange-800' },
+];
+
+const SURFACES = ['M', 'O', 'D', 'B', 'L'];
+
+export function Odontogram({
+  lang,
+  findings,
+  plannedItems = [],
+  executions = [],
+  templates = [],
+  onSaveTooth,
+}: OdontogramProps) {
+  const [dentition, setDentition] = useState<'permanent' | 'primary'>('permanent');
+  const [selectedTooth, setSelectedTooth] = useState<string>('16');
+  const existing = findings.find((f) => f.toothNumber === selectedTooth);
+
+  const [condition, setCondition] = useState<string>(existing?.condition ?? 'healthy');
+  const [surfaces, setSurfaces] = useState<string[]>(existing?.surfaces ?? []);
+  const [notes, setNotes] = useState<string>(existing?.notes ?? '');
+  const [saving, setSaving] = useState(false);
+
+  const selectTooth = (toothNum: string) => {
+    setSelectedTooth(toothNum);
+    const f = findings.find((x) => x.toothNumber === toothNum);
+    setCondition(f?.condition ?? 'healthy');
+    setSurfaces(f?.surfaces ?? []);
+    setNotes(f?.notes ?? '');
+  };
+
+  const toggleSurface = (s: string) => {
+    setSurfaces((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await onSaveTooth({
+        toothNumber: selectedTooth,
+        condition,
+        surfaces,
+        notes,
+        dentitionType: dentition,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const getTemplateName = (id: string) => {
+    const tpl = templates.find((x) => x.id === id);
+    return tpl ? (lang === 'ar' ? tpl.nameAr : tpl.name) : id.slice(0, 8);
+  };
+
+  const upper = dentition === 'permanent' ? PERMANENT_UPPER : PRIMARY_UPPER;
+  const lower = dentition === 'permanent' ? PERMANENT_LOWER : PRIMARY_LOWER;
+
+  const selectedPlans = plannedItems.filter((p) => p.toothNumber === selectedTooth);
+  const selectedExecs = executions.filter((e) => e.toothNumber === selectedTooth && e.status !== 'reversed');
+
+  const renderArchRow = (teeth: string[]) => (
+    <div dir="ltr" className="grid grid-cols-8 sm:grid-cols-16 gap-1.5">
+      {teeth.map((num) => {
+        const f = findings.find((x) => x.toothNumber === num);
+        const condObj = CONDITIONS.find((c) => c.code === (f?.condition ?? 'healthy')) ?? CONDITIONS[0];
+        const plannedCount = plannedItems.filter((p) => p.toothNumber === num && p.status === 'planned').length;
+        const completedCount = executions.filter(
+          (e) => e.toothNumber === num && (e.status === 'approved' || e.status === 'invoiced'),
+        ).length;
+        const isSelected = selectedTooth === num;
+        return (
+          <button
+            key={num}
+            type="button"
+            onClick={() => selectTooth(num)}
+            className={`relative flex flex-col items-center justify-between rounded-lg border p-1.5 transition-all ${condObj.fill} ${
+              isSelected
+                ? 'ring-2 ring-[#1686D9] border-[#1686D9]'
+                : plannedCount > 0 && completedCount === 0
+                  ? 'border-dashed border-[#35B6D2]'
+                  : 'hover:border-[#1686D9]/60'
+            }`}
+          >
+            <div className="w-full flex items-center justify-between gap-0.5">
+              <span className="font-mono text-[11px] font-semibold tabular-nums">{num}</span>
+              <span className="flex items-center gap-0.5">
+                {plannedCount > 0 && (
+                  <Clock
+                    className="h-2.5 w-2.5 text-[#35B6D2]"
+                    aria-label={t(lang, 'toothStatusPlanned')}
+                  />
+                )}
+                {completedCount > 0 && (
+                  <CheckCircle2
+                    className="h-2.5 w-2.5 text-[#16A34A]"
+                    aria-label={t(lang, 'toothStatusCompleted')}
+                  />
+                )}
+              </span>
+            </div>
+            <svg viewBox="0 0 24 24" className="h-5 w-5 my-0.5 opacity-80" fill="none" stroke="currentColor" strokeWidth="1.6">
+              <path d="M7 5c1.5-1.5 3.5-1 5 0 1.5-1 3.5-1.5 5 0 1.8 1.8 1.5 5 .5 8-.6 1.8-1 4.5-1.8 6-.5.9-1.5.5-2-1.5-.4-1.5-1-2.5-1.7-2.5s-1.3 1-1.7 2.5c-.5 2-1.5 2.4-2 1.5-.8-1.5-1.2-4.2-1.8-6-1-3-1.3-6.2.5-8z" />
+            </svg>
+            <span className="text-[10px] truncate max-w-full">
+              {f && f.condition !== 'healthy' ? (lang === 'ar' ? condObj.ar : condObj.en) : '—'}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-[#142D4E]">{t(lang, 'odontogramTitle')}</h3>
+          <div className="mt-1 flex flex-wrap items-center gap-4 text-[11px] text-[#52677D]">
+            <span>{lang === 'ar' ? 'الحالة المسجلة باللون' : 'Color = Existing finding'}</span>
+            <span className="inline-flex items-center gap-1 text-[#0E7490] font-medium">
+              <Clock className="h-3 w-3 text-[#35B6D2]" />
+              {t(lang, 'toothStatusPlanned')}
+            </span>
+            <span className="inline-flex items-center gap-1 text-[#16A34A] font-medium">
+              <CheckCircle2 className="h-3 w-3 text-[#16A34A]" />
+              {t(lang, 'toothStatusCompleted')}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-[#F1F8FC] border border-[#DCEAF3] rounded-lg">
+          <button
+            type="button"
+            onClick={() => {
+              setDentition('permanent');
+              selectTooth('16');
+            }}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+              dentition === 'permanent' ? 'bg-white text-[#142D4E] shadow-xs border border-[#DCEAF3]' : 'text-[#52677D]'
+            }`}
+          >
+            {t(lang, 'permanentTeeth')}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDentition('primary');
+              selectTooth('55');
+            }}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+              dentition === 'primary' ? 'bg-white text-[#142D4E] shadow-xs border border-[#DCEAF3]' : 'text-[#52677D]'
+            }`}
+          >
+            {t(lang, 'primaryTeeth')}
+          </button>
+        </div>
+      </div>
+
+      {/* Upper & Lower Dental Arches */}
+      <div className="rounded-xl border border-[#DCEAF3] bg-[#F1F8FC]/60 p-4 space-y-3">
+        <div className="text-[11px] font-medium text-[#52677D] text-center">
+          {lang === 'ar' ? 'الفك العلوي (يمين ← يسار)' : 'Maxillary Arch (Upper)'}
+        </div>
+        {renderArchRow(upper)}
+        <div className="border-t border-dashed border-[#DCEAF3] my-1" />
+        {renderArchRow(lower)}
+        <div className="text-[11px] font-medium text-[#52677D] text-center">
+          {lang === 'ar' ? 'الفك السفلي (يمين ← يسار)' : 'Mandibular Arch (Lower)'}
+        </div>
+      </div>
+
+      {/* Selected Tooth Editor */}
+      <div className="rounded-xl border border-[#DCEAF3] bg-white p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-semibold text-[#142D4E]">
+              {lang === 'ar' ? 'السن المحدد:' : 'Selected Tooth:'}
+            </span>
+            <span className="font-mono text-sm font-bold text-[#1686D9]">#{selectedTooth}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1686D9] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
+          >
+            <Check className="h-3.5 w-3.5" />
+            <span>{saving ? '...' : t(lang, 'save')}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-[#52677D] mb-1.5">
+              {lang === 'ar' ? 'الحالة السريرية' : 'Condition'}
+            </label>
+            <select
+              value={condition}
+              onChange={(e) => setCondition(e.target.value)}
+              className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm text-[#142D4E]"
+            >
+              {CONDITIONS.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {lang === 'ar' ? c.ar : c.en}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[#52677D] mb-1.5">
+              {lang === 'ar' ? 'الأسطح السنية' : 'Surfaces'}
+            </label>
+            <div className="flex items-center gap-1.5">
+              {SURFACES.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => toggleSurface(s)}
+                  className={`h-9 w-9 rounded-lg border font-mono text-xs font-semibold transition-colors ${
+                    surfaces.includes(s)
+                      ? 'bg-[#1686D9] border-[#1686D9] text-white'
+                      : 'bg-white border-[#DCEAF3] text-[#142D4E] hover:bg-[#EBF6FD]'
+                  }`}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[#52677D] mb-1.5">
+              {lang === 'ar' ? 'ملاحظات السن' : 'Tooth Notes'}
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder={lang === 'ar' ? 'وصف الحالة...' : 'Clinical observation...'}
+              className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm text-[#142D4E]"
+            />
+          </div>
+        </div>
+
+        {/* Linked Treatment Plans & Completed Procedures on Selected Tooth */}
+        {(selectedPlans.length > 0 || selectedExecs.length > 0) && (
+          <div className="pt-3 border-t border-[#DCEAF3] grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div>
+              <div className="font-semibold text-[#142D4E] mb-1.5 flex items-center gap-1.5">
+                <Clock className="h-3.5 w-3.5 text-[#35B6D2]" />
+                <span>{t(lang, 'toothStatusPlanned')}</span>
+              </div>
+              {selectedPlans.length === 0 ? (
+                <div className="text-[#52677D]">—</div>
+              ) : (
+                <div className="space-y-1">
+                  {selectedPlans.map((p) => (
+                    <div key={p.id} className="flex items-center justify-between rounded bg-[#F1F8FC] px-2.5 py-1.5">
+                      <span className="font-medium text-[#142D4E]">{getTemplateName(p.templateId)}</span>
+                      <span className="font-mono tabular-nums text-[#52677D]">
+                        {formatMoney(p.estimatedUnitPrice, p.currencyCode)} · {p.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <div className="font-semibold text-[#142D4E] mb-1.5 flex items-center gap-1.5">
+                <CheckCircle2 className="h-3.5 w-3.5 text-[#16A34A]" />
+                <span>{t(lang, 'toothStatusCompleted')}</span>
+              </div>
+              {selectedExecs.length === 0 ? (
+                <div className="text-[#52677D]">—</div>
+              ) : (
+                <div className="space-y-1">
+                  {selectedExecs.map((e) => (
+                    <div key={e.id} className="flex items-center justify-between rounded bg-[#F1F8FC] px-2.5 py-1.5">
+                      <span className="font-medium text-[#142D4E]">{getTemplateName(e.templateId)}</span>
+                      <span className="font-mono tabular-nums text-[#16A34A]">
+                        {formatMoney(e.agreedPrice, e.currencyCode)} · {e.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

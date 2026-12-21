@@ -1,0 +1,30 @@
+{
+  "version": "1.0.0",
+  "updatedAt": "2026-12-19",
+  "storageStrategy": "local-bundled-public-assets",
+  "externalImageUrlsAllowed": false,
+  "assets": [
+    {
+      "id": "dental-hero-tooth",
+      "path": "/assets/branding/dental-hero-tooth.png",
+      "type": "image/png",
+      "sizeBytes": 679483,
+      "dimensions": { "width": 1851, "height": 1620 },
+      "colorType": "RGB (no alpha — seamless gradient blend required in hero container)",
+      "role": "Primary 3D glowing anatomical tooth graphic on authentication hero panel (Desktop, Tablet, Mobile)",
+      "mobileVariant": "Responsive CSS scaling with lighter reduced-motion animation",
+      "themeSupport": ["light"],
+      "source": "Extracted local master reference asset (no remote URL, no text, no watermark)"
+    },
+    {
+      "id": "dental-symbol-svg",
+      "path": "/assets/branding/dental-symbol.svg",
+      "type": "image/svg+xml",
+      "sizeBytes": 1186,
+      "dimensions": { "width": 64, "height": 64 },
+      "role": "Vector geometric brand mark and browser favicon across Login, Sidebar, Setup, and Demo banner",
+      "mobileVariant": "Vector scales cleanly to all DPIs",
+      "themeSupport": ["light", "dark"]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Dental Clinic OS",
+  "description": "نظام تشغيل وإدارة موحّد لعيادات الأسنان — المواعيد، التوثيق السريري والمخطط السني، المخزون والدفعات FEFO، الفواتير متعددة العملات، ومحرك التكلفة والربحية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

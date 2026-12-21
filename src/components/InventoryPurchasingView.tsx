@@ -1,0 +1,1092 @@
+import { useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  PackageCheck,
+  Plus,
+  RotateCcw,
+  ShieldAlert,
+  UserPlus,
+} from 'lucide-react';
+import { authFetch } from '../lib/firebase.ts';
+import { formatDecimalString } from '../lib/decimal.ts';
+import type {
+  InventoryValuationRow,
+  Lang,
+  Material,
+  MaterialLot,
+  MaterialUsageRow,
+  PurchaseInvoice,
+  StockMovement,
+  Supplier,
+} from '../types/clinic.ts';
+import { formatMoney, t } from '../i18n/translations.ts';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
+
+interface InventoryPurchasingViewProps {
+  lang: Lang;
+  materials: Material[];
+  lots: MaterialLot[];
+  movements: StockMovement[];
+  suppliers: Supplier[];
+  purchaseInvoices: PurchaseInvoice[];
+  inventoryValuation: InventoryValuationRow[];
+  materialUsage: MaterialUsageRow[];
+  totalInventoryValuationUSD: string;
+  onRefresh: () => Promise<void>;
+}
+
+export function InventoryPurchasingView({
+  lang,
+  materials,
+  lots,
+  movements,
+  suppliers,
+  purchaseInvoices,
+  inventoryValuation,
+  materialUsage,
+  totalInventoryValuationUSD,
+  onRefresh,
+}: InventoryPurchasingViewProps) {
+  const [subTab, setSubTab] = useState<'lots' | 'purchasing' | 'movements'>('lots');
+
+  // New material creation state
+  const [showNewMaterial, setShowNewMaterial] = useState(false);
+  const [matSku, setMatSku] = useState('');
+  const [matNameAr, setMatNameAr] = useState('');
+  const [matNameEn, setMatNameEn] = useState('');
+  const [matCategory, setMatCategory] = useState('restorative');
+  const [matUnit, setMatUnit] = useState('g');
+  const [matMinStock, setMatMinStock] = useState('');
+
+  // New supplier creation state
+  const [showNewSupplier, setShowNewSupplier] = useState(false);
+  const [supNameAr, setSupNameAr] = useState('');
+  const [supNameEn, setSupNameEn] = useState('');
+  const [supPhone, setSupPhone] = useState('');
+  const [supEmail, setSupEmail] = useState('');
+
+  // New purchase invoice state (zero fake defaults)
+  const [supplierId, setSupplierId] = useState('');
+  const [invoiceNumber, setInvoiceNumber] = useState('');
+  const [currencyCode, setCurrencyCode] = useState<'USD' | 'SYP'>('USD');
+  const [materialId, setMaterialId] = useState('');
+  const [packDescription, setPackDescription] = useState('');
+  const [quantityPacks, setQuantityPacks] = useState('');
+  const [baseUnitsPerPack, setBaseUnitsPerPack] = useState('');
+  const [unitPricePerPack, setUnitPricePerPack] = useState('');
+  const [shippingAndTax, setShippingAndTax] = useState('');
+  const [lotNumber, setLotNumber] = useState('');
+  const [expiryDate, setExpiryDate] = useState('');
+
+  // Separated Partial Physical Return state
+  const [returnLotId, setReturnLotId] = useState('');
+  const [returnQty, setReturnQty] = useState('');
+  const [returnReason, setReturnReason] = useState('');
+
+  // Waste / Damage / Inventory Adjustment state
+  const [adjLotId, setAdjLotId] = useState('');
+  const [adjType, setAdjType] = useState<'waste' | 'damage' | 'adjustment_in' | 'adjustment_out'>('waste');
+  const [adjQty, setAdjQty] = useState('');
+  const [adjReason, setAdjReason] = useState('');
+
+  const [confirmReceiptId, setConfirmReceiptId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const effectiveSupplierId =
+    supplierId && suppliers.some((s) => s.id === supplierId) ? supplierId : (suppliers[0]?.id ?? '');
+  const effectiveMaterialId =
+    materialId && materials.some((m) => m.id === materialId) ? materialId : (materials[0]?.id ?? '');
+  const effectiveReturnLotId =
+    returnLotId && lots.some((l) => l.id === returnLotId) ? returnLotId : (lots[0]?.id ?? '');
+  const effectiveAdjLotId =
+    adjLotId && lots.some((l) => l.id === adjLotId) ? adjLotId : (lots[0]?.id ?? '');
+
+  const handleCreateMaterial = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!matSku.trim() || !matNameAr.trim() || !matUnit.trim()) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await authFetch('/api/v1/materials', {
+        method: 'POST',
+        body: JSON.stringify({
+          sku: matSku.trim(),
+          name: (matNameEn || matNameAr).trim(),
+          nameAr: matNameAr.trim(),
+          category: matCategory,
+          baseUnitCode: matUnit.trim(),
+          minStockLevel: matMinStock.trim() || '0',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg({ type: 'err', text: data.error || 'Failed to create material' });
+      } else {
+        setMatSku('');
+        setMatNameAr('');
+        setMatNameEn('');
+        setMatMinStock('');
+        setShowNewMaterial(false);
+        setMsg({
+          type: 'ok',
+          text: lang === 'ar' ? 'تم تسجيل المادة في دليل المخزون بنجاح.' : 'Material registered in catalog.',
+        });
+        await onRefresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateSupplier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supNameAr.trim()) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await authFetch('/api/v1/suppliers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: (supNameEn || supNameAr).trim(),
+          nameAr: supNameAr.trim(),
+          phone: supPhone.trim() || undefined,
+          email: supEmail.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg({ type: 'err', text: data.error || 'Failed to create supplier' });
+      } else {
+        setSupNameAr('');
+        setSupNameEn('');
+        setSupPhone('');
+        setSupEmail('');
+        setShowNewSupplier(false);
+        setMsg({
+          type: 'ok',
+          text: lang === 'ar' ? 'تم تسجيل المورد بنجاح.' : 'Supplier registered.',
+        });
+        await onRefresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreatePO = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      !effectiveSupplierId ||
+      !effectiveMaterialId ||
+      !invoiceNumber.trim() ||
+      !quantityPacks.trim() ||
+      !baseUnitsPerPack.trim() ||
+      !unitPricePerPack.trim() ||
+      !lotNumber.trim() ||
+      !expiryDate
+    ) {
+      return;
+    }
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await authFetch('/api/v1/purchase-invoices', {
+        method: 'POST',
+        body: JSON.stringify({
+          supplierId: effectiveSupplierId,
+          invoiceNumber: invoiceNumber.trim(),
+          invoiceDate: todayStr,
+          currencyCode,
+          shippingAndTax: shippingAndTax.trim() || '0',
+          lines: [
+            {
+              materialId: effectiveMaterialId,
+              packDescription: packDescription.trim() || (lang === 'ar' ? 'عبوة قياسية' : 'Standard Pack'),
+              quantityPacks: quantityPacks.trim(),
+              baseUnitsPerPack: baseUnitsPerPack.trim(),
+              unitPricePerPack: unitPricePerPack.trim(),
+              lotNumber: lotNumber.trim(),
+              expiryDate,
+            },
+          ],
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg({ type: 'err', text: data.error || 'Failed to create purchase invoice' });
+      } else {
+        setMsg({
+          type: 'ok',
+          text:
+            lang === 'ar'
+              ? 'تم تسجيل فاتورة الشراء وإذن الاستلام كمسودة — لن تدخل الكمية للمخزون قبل اعتماد الاستلام.'
+              : 'Purchase invoice & draft receipt created. Stock stays excluded until receipt approval.',
+        });
+        setInvoiceNumber('');
+        setPackDescription('');
+        setQuantityPacks('');
+        setBaseUnitsPerPack('');
+        setUnitPricePerPack('');
+        setShippingAndTax('');
+        setLotNumber('');
+        setExpiryDate('');
+        await onRefresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApproveReceipt = async () => {
+    if (!confirmReceiptId) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await authFetch(`/api/v1/goods-receipts/${confirmReceiptId}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg({ type: 'err', text: data.error || 'Failed to approve receipt' });
+      } else {
+        setMsg({
+          type: 'ok',
+          text: lang === 'ar' ? 'تم اعتماد الاستلام وإنشاء دفعة (Lot) مستقلة بتكلفة الوحدة الأساسية.' : 'Goods receipt approved and Lot created.',
+        });
+        await onRefresh();
+      }
+    } finally {
+      setBusy(false);
+      setConfirmReceiptId(null);
+    }
+  };
+
+  const handlePartialReturn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveReturnLotId || !returnQty.trim() || !returnReason.trim()) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await authFetch('/api/v1/stock-movements/return', {
+        method: 'POST',
+        body: JSON.stringify({
+          lotId: effectiveReturnLotId,
+          quantityBase: returnQty.trim(),
+          reason: returnReason.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg({ type: 'err', text: data.error || 'Partial return failed' });
+      } else {
+        setReturnQty('');
+        setReturnReason('');
+        setMsg({
+          type: 'ok',
+          text: lang === 'ar' ? 'تم تسجيل المرتجع الجزئي إلى الدفعة الأصلية بنجاح.' : 'Partial physical return posted to original lot.',
+        });
+        await onRefresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdjustment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveAdjLotId || !adjQty.trim() || !adjReason.trim()) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await authFetch('/api/v1/stock-movements/adjust', {
+        method: 'POST',
+        body: JSON.stringify({
+          lotId: effectiveAdjLotId,
+          movementType: adjType,
+          quantityBase: adjQty.trim(),
+          reason: adjReason.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMsg({ type: 'err', text: data.error || 'Adjustment failed' });
+      } else {
+        setAdjQty('');
+        setAdjReason('');
+        setMsg({ type: 'ok', text: lang === 'ar' ? 'تم تسجيل الحركة المخزنية الموثقة' : 'Stock adjustment posted' });
+        await onRefresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const getMaterialName = (id: string) => {
+    const m = materials.find((x) => x.id === id);
+    return m ? (lang === 'ar' ? `${m.nameAr} (${m.baseUnitCode})` : `${m.name} (${m.baseUnitCode})`) : id;
+  };
+  const getSupplierName = (id: string) => {
+    const s = suppliers.find((x) => x.id === id);
+    return s ? (lang === 'ar' ? s.nameAr : s.name) : '—';
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-1 p-1 bg-white border border-[#DCEAF3] rounded-lg">
+          <button
+            type="button"
+            onClick={() => setSubTab('lots')}
+            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              subTab === 'lots' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
+            }`}
+          >
+            {lang === 'ar' ? 'المواد والدفعات (FEFO)' : 'Materials & Lots (FEFO)'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('purchasing')}
+            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              subTab === 'purchasing' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
+            }`}
+          >
+            {lang === 'ar' ? 'المشتريات واعتماد الاستلام' : 'Purchasing & Receipts'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('movements')}
+            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              subTab === 'movements' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
+            }`}
+          >
+            {lang === 'ar' ? 'حركات المخزون والمرتجع والهدر' : 'Movements, Returns & Waste'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowNewMaterial((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
+          >
+            <Plus className="h-3.5 w-3.5 text-[#1686D9]" />
+            <span>{lang === 'ar' ? 'إضافة مادة' : 'New Material'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowNewSupplier((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
+          >
+            <UserPlus className="h-3.5 w-3.5 text-[#1686D9]" />
+            <span>{lang === 'ar' ? 'إضافة مورد' : 'New Supplier'}</span>
+          </button>
+        </div>
+      </div>
+
+      {msg && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+            msg.type === 'ok' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-800'
+          }`}
+        >
+          {msg.text}
+        </div>
+      )}
+
+      {showNewMaterial && (
+        <form onSubmit={handleCreateMaterial} className="rounded-xl border border-[#BFE3F8] bg-[#EBF6FD]/50 p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-[#142D4E]">
+              {lang === 'ar' ? 'تعريف مادة مخزنية جديدة' : 'Register New Inventory Material'}
+            </h3>
+            <button type="button" onClick={() => setShowNewMaterial(false)} className="text-xs text-[#52677D] hover:text-[#142D4E]">
+              {t(lang, 'cancel')}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <input
+              type="text"
+              required
+              value={matSku}
+              onChange={(e) => setMatSku(e.target.value)}
+              placeholder={lang === 'ar' ? 'رمز SKU (مثال: COMP-A2)' : 'SKU (e.g. COMP-A2)'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs font-mono"
+            />
+            <input
+              type="text"
+              required
+              value={matNameAr}
+              onChange={(e) => setMatNameAr(e.target.value)}
+              placeholder={lang === 'ar' ? 'اسم المادة بالعربية *' : 'Arabic Name *'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs"
+            />
+            <input
+              type="text"
+              value={matNameEn}
+              onChange={(e) => setMatNameEn(e.target.value)}
+              placeholder={lang === 'ar' ? 'الاسم بالإنجليزية (اختياري)' : 'English Name (optional)'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs"
+            />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <select value={matCategory} onChange={(e) => setMatCategory(e.target.value)} className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs">
+              <option value="restorative">{lang === 'ar' ? 'حشوات وترميم' : 'Restorative'}</option>
+              <option value="anesthesia">{lang === 'ar' ? 'تخدير' : 'Anesthesia'}</option>
+              <option value="endodontic">{lang === 'ar' ? 'علاج جذور' : 'Endodontic'}</option>
+              <option value="consumable">{lang === 'ar' ? 'مستهلكات' : 'Consumable'}</option>
+            </select>
+            <input
+              type="text"
+              required
+              value={matUnit}
+              onChange={(e) => setMatUnit(e.target.value)}
+              placeholder={lang === 'ar' ? 'الوحدة الأساسية (g / ml / pc)' : 'Base Unit (g / ml / pc)'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs font-mono"
+            />
+            <input
+              type="text"
+              value={matMinStock}
+              onChange={(e) => setMatMinStock(e.target.value)}
+              placeholder={lang === 'ar' ? 'حد التنبيه الأدنى (مثال: 5)' : 'Min Stock Level (e.g. 5)'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs font-mono"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={busy || !matSku.trim() || !matNameAr.trim() || !matUnit.trim()}
+            className="rounded-lg bg-[#1686D9] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
+          >
+            {lang === 'ar' ? 'حفظ المادة' : 'Save Material'}
+          </button>
+        </form>
+      )}
+
+      {showNewSupplier && (
+        <form onSubmit={handleCreateSupplier} className="rounded-xl border border-[#BFE3F8] bg-[#EBF6FD]/50 p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-[#142D4E]">
+              {lang === 'ar' ? 'إضافة مورد جديد' : 'Register New Supplier'}
+            </h3>
+            <button type="button" onClick={() => setShowNewSupplier(false)} className="text-xs text-[#52677D] hover:text-[#142D4E]">
+              {t(lang, 'cancel')}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <input
+              type="text"
+              required
+              value={supNameAr}
+              onChange={(e) => setSupNameAr(e.target.value)}
+              placeholder={lang === 'ar' ? 'اسم المورد بالعربية *' : 'Arabic Name *'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs"
+            />
+            <input
+              type="text"
+              value={supNameEn}
+              onChange={(e) => setSupNameEn(e.target.value)}
+              placeholder={lang === 'ar' ? 'الاسم بالإنجليزية (اختياري)' : 'English Name'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs"
+            />
+            <input
+              type="text"
+              value={supPhone}
+              onChange={(e) => setSupPhone(e.target.value)}
+              placeholder={lang === 'ar' ? 'رقم الهاتف' : 'Phone'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs font-mono"
+            />
+            <input
+              type="email"
+              value={supEmail}
+              onChange={(e) => setSupEmail(e.target.value)}
+              placeholder={lang === 'ar' ? 'البريد الإلكتروني' : 'Email'}
+              className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-2 text-xs font-mono"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={busy || !supNameAr.trim()}
+            className="rounded-lg bg-[#1686D9] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
+          >
+            {lang === 'ar' ? 'حفظ المورد' : 'Save Supplier'}
+          </button>
+        </form>
+      )}
+
+      {subTab === 'lots' && (
+        <div className="space-y-6">
+          {/* Inventory Valuation KPI strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+              <div className="text-xs font-medium text-[#52677D]">{t(lang, 'inventoryValuation')}</div>
+              <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#1686D9]">
+                {formatMoney(totalInventoryValuationUSD, 'USD')}
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+              <div className="text-xs font-medium text-[#52677D]">
+                {lang === 'ar' ? 'المواد المسجلة / الدفعات النشطة' : 'Catalog Materials / Active Lots'}
+              </div>
+              <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#142D4E]">
+                {materials.length} / {lots.filter((l) => l.status === 'active').length}
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+              <div className="text-xs font-medium text-[#52677D]">{t(lang, 'inventoryAlerts')}</div>
+              <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-amber-700">
+                {materials.filter((m) => m.isLowStock || m.expiredCount > 0 || m.expiringSoonCount > 0).length}
+              </div>
+            </div>
+          </div>
+
+          <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#DCEAF3]">
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar' ? 'أرصدة المواد الصالحة والتقييم المالي' : 'Valid Stock Balances & Financial Valuation'}
+              </h2>
+            </div>
+            {materials.length === 0 ? (
+              <div className="p-8 text-center text-sm text-[#52677D]">
+                {lang === 'ar'
+                  ? 'لا توجد مواد مسجلة بعد. أضف أول مادة عبر زر "إضافة مادة" ثم سجل فاتورة الشراء.'
+                  : 'No materials registered yet. Click "New Material" to add your first stock item.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                    <tr>
+                      <th className="py-3 px-4 text-start font-medium">SKU</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الوحدة الأساسية' : 'Base Unit'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الرصيد الصالح' : 'Valid Qty'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'حد التنبيه' : 'Min Level'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{t(lang, 'inventoryValuation')}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DCEAF3]">
+                    {materials.map((m) => {
+                      const valRow = inventoryValuation.find((v) => v.materialId === m.id);
+                      return (
+                        <tr key={m.id} className="hover:bg-[#F1F8FC]/60">
+                          <td className="py-3 px-4 font-mono text-xs text-[#52677D]">{m.sku}</td>
+                          <td className="py-3 px-4 font-medium text-[#142D4E]">{lang === 'ar' ? m.nameAr : m.name}</td>
+                          <td className="py-3 px-4 font-mono text-xs text-[#52677D]">{m.baseUnitCode}</td>
+                          <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#142D4E]">
+                            {formatDecimalString(m.availableValidQty, 2)}
+                          </td>
+                          <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D]">
+                            {formatDecimalString(m.minStockLevel, 2)}
+                          </td>
+                          <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9]">
+                            {formatMoney(valRow?.valuationUSD ?? '0.00', 'USD')}
+                          </td>
+                          <td className="py-3 px-4">
+                            {m.isLowStock ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700">
+                                <AlertCircle className="h-3.5 w-3.5" />
+                                {t(lang, 'lowStock')}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                {lang === 'ar' ? 'متوفر' : 'Nominal'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#DCEAF3]">
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar'
+                  ? 'الدفعات النشطة مرتبة حسب FEFO وتتبع الموردين'
+                  : 'Lots Ordered by FEFO & Supplier Traceability'}
+              </h2>
+            </div>
+            {lots.length === 0 ? (
+              <div className="p-8 text-center text-sm text-[#52677D]">
+                {lang === 'ar'
+                  ? 'لا توجد دفعات (Lots) مستلمة بعد. يتم إنشاء الدفعات عند اعتماد إذن الاستلام.'
+                  : 'No inventory lots received yet. Lots are generated upon goods receipt approval.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                    <tr>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'رقم الدفعة' : 'Lot #'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المورد / الشراء' : 'Supplier / Purchase'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'معامل التحويل' : 'Conversion'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'تاريخ الانتهاء' : 'Expiry'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'المتبقي / الأولي' : 'Remaining / Init'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'تكلفة الوحدة (USD)' : 'Unit Cost (USD)'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DCEAF3]">
+                    {lots.map((l) => {
+                      const isExpired = l.expiryDate < todayStr;
+                      return (
+                        <tr key={l.id} className="hover:bg-[#F1F8FC]/60">
+                          <td className="py-3 px-4 font-mono text-xs font-semibold text-[#142D4E]">{l.lotNumber}</td>
+                          <td className="py-3 px-4 text-[#142D4E]">{getMaterialName(l.materialId)}</td>
+                          <td className="py-3 px-4 text-xs text-[#52677D]">
+                            <div>{l.supplierId ? getSupplierName(l.supplierId) : '—'}</div>
+                            {l.purchaseDate && <div className="font-mono text-[11px]">{l.purchaseDate}</div>}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-[#52677D] font-mono">
+                            {l.purchaseUnit ? `${l.purchaseUnit} × ${formatDecimalString(l.conversionFactor ?? '1', 2)}` : '—'}
+                          </td>
+                          <td className="py-3 px-4 font-mono tabular-nums text-xs text-[#142D4E]">{l.expiryDate}</td>
+                          <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">
+                            {formatDecimalString(l.remainingBaseQty, 2)} / {formatDecimalString(l.initialBaseQty, 2)}
+                          </td>
+                          <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">
+                            ${formatDecimalString(l.unitCostReporting, 4)}
+                          </td>
+                          <td className="py-3 px-4">
+                            {isExpired ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-red-700">
+                                <ShieldAlert className="h-3.5 w-3.5" />
+                                {t(lang, 'expired')}
+                              </span>
+                            ) : (
+                              <span className="text-xs font-mono text-[#52677D]">{l.status}</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {materialUsage.length > 0 && (
+            <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
+              <div className="px-6 py-4 border-b border-[#DCEAF3]">
+                <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'usageByApprovedProcedures')}</h2>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                    <tr>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'عدد الإجراءات' : 'Executions'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الكمية المستهلكة' : 'Consumed Qty'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'إجمالي التكلفة (USD)' : 'Total Cost (USD)'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DCEAF3]">
+                    {materialUsage.map((row) => (
+                      <tr key={row.materialId} className="hover:bg-[#F1F8FC]/60">
+                        <td className="py-3 px-4 font-medium text-[#142D4E]">
+                          {lang === 'ar' ? row.nameAr : row.name} ({row.baseUnitCode})
+                        </td>
+                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D]">{row.executionCount}</td>
+                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">
+                          {formatDecimalString(row.totalQuantityBase, 2)} {row.baseUnitCode}
+                        </td>
+                        <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9]">
+                          {formatMoney(row.totalCostUSD, 'USD')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {subTab === 'purchasing' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <form onSubmit={handleCreatePO} className="lg:col-span-5 rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-3 h-fit">
+            <div className="flex items-center gap-2 mb-2">
+              <Plus className="h-4 w-4 text-[#1686D9]" />
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar' ? 'تسجيل فاتورة شراء جديدة' : 'New Purchase Invoice'}
+              </h2>
+            </div>
+
+            {(suppliers.length === 0 || materials.length === 0) && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                {lang === 'ar'
+                  ? 'أضف مورداً ومادة واحدة على الأقل قبل تسجيل فاتورة شراء.'
+                  : 'Register at least one supplier and one material before creating a purchase invoice.'}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'المورد' : 'Supplier'}</label>
+                <select value={effectiveSupplierId} onChange={(e) => setSupplierId(e.target.value)} className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs">
+                  {suppliers.length === 0 ? (
+                    <option value="">{lang === 'ar' ? 'لا يوجد موردون' : 'No suppliers'}</option>
+                  ) : (
+                    suppliers.map((s) => (
+                      <option key={s.id} value={s.id}>{lang === 'ar' ? s.nameAr : s.name}</option>
+                    ))
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'رقم الفاتورة' : 'Invoice #'}</label>
+                <input
+                  type="text"
+                  required
+                  value={invoiceNumber}
+                  onChange={(e) => setInvoiceNumber(e.target.value)}
+                  placeholder="PI-001"
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'المادة' : 'Material'}</label>
+              <select value={effectiveMaterialId} onChange={(e) => setMaterialId(e.target.value)} className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs">
+                {materials.length === 0 ? (
+                  <option value="">{lang === 'ar' ? 'لا توجد مواد' : 'No materials'}</option>
+                ) : (
+                  materials.map((m) => (
+                    <option key={m.id} value={m.id}>{lang === 'ar' ? m.nameAr : m.name} ({m.baseUnitCode})</option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'عدد العبوات' : 'Packs'}</label>
+                <input
+                  type="text"
+                  required
+                  value={quantityPacks}
+                  onChange={(e) => setQuantityPacks(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'وحدات/عبوة' : 'Units/Pack'}</label>
+                <input
+                  type="text"
+                  required
+                  value={baseUnitsPerPack}
+                  onChange={(e) => setBaseUnitsPerPack(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'سعر العبوة' : 'Pack Price'}</label>
+                <input
+                  type="text"
+                  required
+                  value={unitPricePerPack}
+                  onChange={(e) => setUnitPricePerPack(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'العملة' : 'Currency'}</label>
+                <select value={currencyCode} onChange={(e) => setCurrencyCode(e.target.value as 'USD' | 'SYP')} className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono">
+                  <option value="USD">USD</option>
+                  <option value="SYP">SYP</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'شحن/ضرائب' : 'Extra Cost'}</label>
+                <input
+                  type="text"
+                  value={shippingAndTax}
+                  onChange={(e) => setShippingAndTax(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'وصف العبوة' : 'Pack Label'}</label>
+                <input
+                  type="text"
+                  value={packDescription}
+                  onChange={(e) => setPackDescription(e.target.value)}
+                  placeholder={lang === 'ar' ? 'علبة / سرنج' : 'Box / Syringe'}
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'رقم الدفعة Lot' : 'Lot #'}</label>
+                <input
+                  type="text"
+                  required
+                  value={lotNumber}
+                  onChange={(e) => setLotNumber(e.target.value)}
+                  placeholder="LOT-001"
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'تاريخ الانتهاء' : 'Expiry Date'}</label>
+                <input
+                  type="date"
+                  required
+                  value={expiryDate}
+                  onChange={(e) => setExpiryDate(e.target.value)}
+                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy || !effectiveSupplierId || !effectiveMaterialId}
+              className="w-full rounded-lg bg-[#1686D9] py-2.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
+            >
+              {lang === 'ar' ? 'حفظ فاتورة الشراء (إنشاء مسودة استلام)' : 'Save Purchase Invoice'}
+            </button>
+          </form>
+
+          <section className="lg:col-span-7 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#DCEAF3]">
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar' ? 'فواتير الشراء وبوابة اعتماد الاستلام' : 'Purchase Invoices & Goods Receipt Gate'}
+              </h2>
+            </div>
+            {purchaseInvoices.length === 0 ? (
+              <div className="p-8 text-center text-sm text-[#52677D]">
+                {lang === 'ar' ? 'لا توجد فواتير شراء مسجلة بعد.' : 'No purchase invoices recorded yet.'}
+              </div>
+            ) : (
+              <div className="divide-y divide-[#DCEAF3]">
+                {purchaseInvoices.map((po) => (
+                  <div key={po.id} className="p-5 flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-sm font-bold text-[#142D4E]">{po.invoiceNumber}</span>
+                        <span className="text-xs text-[#52677D]">· {getSupplierName(po.supplierId)}</span>
+                      </div>
+                      <div className="text-xs text-[#52677D] mt-1 font-mono">
+                        {po.invoiceDate} · {formatMoney(po.totalAmount, po.currencyCode)} (USD: {formatMoney(po.reportingTotal)})
+                      </div>
+                    </div>
+                    <div>
+                      {po.receipt && po.receipt.status === 'draft' ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmReceiptId(po.receipt!.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#1686D9] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0F6EB8]"
+                        >
+                          <PackageCheck className="h-3.5 w-3.5" />
+                          <span>{lang === 'ar' ? 'اعتماد الاستلام وإدخال الدفعة' : 'Approve Goods Receipt'}</span>
+                        </button>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>{lang === 'ar' ? 'مستلم ومعتمد' : 'Received'}</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {subTab === 'movements' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Separated Return vs Waste / Damage / Adjustment workflows */}
+          <div className="lg:col-span-5 space-y-6">
+            {/* 1. Partial Physical Return to Lot (Dedicated endpoint /stock-movements/return) */}
+            <form onSubmit={handlePartialReturn} className="rounded-xl border border-[#BFE3F8] bg-white p-6 space-y-3">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="h-4 w-4 text-[#1686D9]" />
+                <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'partialReturn')}</h2>
+              </div>
+              <p className="text-xs text-[#52677D]">
+                {lang === 'ar'
+                  ? 'يعيد الكمية غير المستعملة إلى رصيد الدفعة الأصلية دون تجاوز الكمية المستلمة مبدئياً (مفصول تماماً عن الهدر والتسوية).'
+                  : 'Returns unused physical stock back into its original Lot capped at initial received quantity.'}
+              </p>
+              <select
+                value={effectiveReturnLotId}
+                onChange={(e) => setReturnLotId(e.target.value)}
+                className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-xs"
+              >
+                {lots.length === 0 ? (
+                  <option value="">{lang === 'ar' ? 'لا توجد دفعات متاحة' : 'No lots available'}</option>
+                ) : (
+                  lots.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.lotNumber} — {getMaterialName(l.materialId)} ({formatDecimalString(l.remainingBaseQty, 2)} / {formatDecimalString(l.initialBaseQty, 2)})
+                    </option>
+                  ))
+                )}
+              </select>
+              <input
+                type="text"
+                required
+                value={returnQty}
+                onChange={(e) => setReturnQty(e.target.value)}
+                placeholder={lang === 'ar' ? 'الكمية المرتجعة بالوحدة الأساسية (0.00)' : 'Returned base qty (0.00)'}
+                className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm font-mono"
+              />
+              <input
+                type="text"
+                required
+                value={returnReason}
+                onChange={(e) => setReturnReason(e.target.value)}
+                placeholder={lang === 'ar' ? 'سبب المرتجع الإلزامي...' : 'Mandatory return reason...'}
+                className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                disabled={busy || !effectiveReturnLotId || !returnQty.trim() || !returnReason.trim()}
+                className="w-full rounded-lg bg-[#1686D9] py-2.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
+              >
+                {t(lang, 'partialReturn')}
+              </button>
+            </form>
+
+            {/* 2. Waste / Damage / Count Adjustment (Dedicated endpoint /stock-movements/adjust) */}
+            <form onSubmit={handleAdjustment} className="rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-3">
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar' ? 'تسجيل هدر / تلف / تسوية جرد' : 'Record Waste / Damage / Adjustment'}
+              </h2>
+              <select
+                value={effectiveAdjLotId}
+                onChange={(e) => setAdjLotId(e.target.value)}
+                className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-xs"
+              >
+                {lots.length === 0 ? (
+                  <option value="">{lang === 'ar' ? 'لا توجد دفعات متاحة' : 'No lots available'}</option>
+                ) : (
+                  lots.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.lotNumber} — {getMaterialName(l.materialId)} ({formatDecimalString(l.remainingBaseQty, 2)})
+                    </option>
+                  ))
+                )}
+              </select>
+              <select
+                value={adjType}
+                onChange={(e) => setAdjType(e.target.value as typeof adjType)}
+                className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-xs"
+              >
+                <option value="waste">{t(lang, 'wasteMovement')}</option>
+                <option value="damage">{t(lang, 'damageMovement')}</option>
+                <option value="adjustment_out">{lang === 'ar' ? 'تسوية عجز جرد' : 'Count Deficit'}</option>
+                <option value="adjustment_in">{lang === 'ar' ? 'تسوية فائض جرد' : 'Count Surplus'}</option>
+              </select>
+              <input
+                type="text"
+                required
+                value={adjQty}
+                onChange={(e) => setAdjQty(e.target.value)}
+                placeholder={lang === 'ar' ? 'الكمية بالوحدة الأساسية (0.00)' : 'Quantity (0.00)'}
+                className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm font-mono"
+              />
+              <input
+                type="text"
+                required
+                value={adjReason}
+                onChange={(e) => setAdjReason(e.target.value)}
+                placeholder={lang === 'ar' ? 'السبب الإلزامي...' : 'Mandatory reason...'}
+                className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                disabled={busy || !effectiveAdjLotId || !adjQty.trim() || !adjReason.trim()}
+                className="w-full rounded-lg bg-[#142D4E] py-2.5 text-xs font-semibold text-white hover:bg-[#0D213B] disabled:opacity-50"
+              >
+                {t(lang, 'save')}
+              </button>
+            </form>
+          </div>
+
+          <section className="lg:col-span-7 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden h-fit">
+            <div className="px-6 py-4 border-b border-[#DCEAF3]">
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar' ? 'سجل الحركات المخزنية (غير قابل للحذف)' : 'Immutable Stock Movements'}
+              </h2>
+            </div>
+            {movements.length === 0 ? (
+              <div className="p-8 text-center text-sm text-[#52677D]">
+                {lang === 'ar' ? 'لا توجد حركات مخزنية مسجلة حتى الآن.' : 'No stock movements recorded yet.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                    <tr>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'النوع' : 'Type'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الكمية' : 'Qty'}</th>
+                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'التكلفة USD' : 'Total USD'}</th>
+                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'السبب' : 'Reason'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#DCEAF3]">
+                    {movements.map((mv) => (
+                      <tr key={mv.id} className="hover:bg-[#F1F8FC]/60">
+                        <td className="py-3 px-4 font-mono text-xs text-[#142D4E]">{mv.movementType}</td>
+                        <td className="py-3 px-4 text-[#142D4E]">{getMaterialName(mv.materialId)}</td>
+                        <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#142D4E]">
+                          {formatDecimalString(mv.quantityBase, 2)}
+                        </td>
+                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D]">
+                          {formatMoney(mv.totalCostReporting)}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-[#52677D]">{mv.reason || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(confirmReceiptId)}
+        lang={lang}
+        busy={busy}
+        title={lang === 'ar' ? 'تأكيد اعتماد استلام البضاعة' : 'Approve Goods Receipt'}
+        description={
+          lang === 'ar'
+            ? 'عند الاعتماد سيتم إنشاء دفعة (Lot) مستقلة وحساب تكلفة الوحدة الأساسية من إجمالي الفاتورة والتكاليف الإضافية ولقطة سعر الصرف.'
+            : 'Approving creates independent inventory Lots with base-unit acquisition cost and locks the FX rate snapshot.'
+        }
+        onConfirm={handleApproveReceipt}
+        onCancel={() => setConfirmReceiptId(null)}
+      />
+    </div>
+  );
+}

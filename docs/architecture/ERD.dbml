@@ -1,0 +1,389 @@
+// Dental Clinic OS — Complete ERD (48 Tables, Multi-Tenant clinic_id, UUID, NUMERIC/DECIMAL)
+// Matches PostgreSQL live schema (src/db/schema.ts) + P2 Opt-In Appointment Reminders
+
+Table clinics {
+  id uuid [pk]
+  name text [not null]
+  name_ar text [not null]
+  base_currency text [not null, default: 'USD']
+  reporting_currency text [not null, default: 'USD']
+  default_tooth_scheme text [not null, default: 'FDI']
+  created_at timestamptz [not null]
+}
+
+Table branches {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  name text [not null]
+  name_ar text [not null]
+  is_active boolean [not null, default: true]
+}
+
+Table chairs {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  branch_id uuid [ref: > branches.id, not null]
+  code text [not null]
+  name text [not null]
+  name_ar text [not null]
+  is_active boolean [not null, default: true]
+}
+
+Table users {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  branch_id uuid [ref: > branches.id]
+  firebase_uid text [unique]
+  email text [not null]
+  role text [not null, note: 'clinic_admin | dentist | receptionist | inventory_manager | accountant']
+  hourly_rate numeric(18,4) [not null]
+  hourly_rate_currency text [not null]
+  is_active boolean [not null, default: true]
+}
+
+Table audit_logs {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  actor_user_id uuid [ref: > users.id]
+  actor_email text [not null]
+  action text [not null]
+  entity_type text [not null]
+  entity_id text [not null]
+  before_state jsonb
+  after_state jsonb
+  reason text
+  created_at timestamptz [not null]
+}
+
+Table idempotency_keys {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  key text [not null]
+  endpoint text [not null]
+  status_code integer [not null]
+  response_body jsonb [not null]
+  Indexes {
+    (clinic_id, key) [unique]
+  }
+}
+
+Table patients {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  branch_id uuid [ref: > branches.id]
+  file_number text [not null]
+  full_name text [not null]
+  full_name_ar text [not null]
+  phone text [not null]
+  primary_dentist_id uuid [ref: > users.id]
+  is_active boolean [not null, default: true]
+}
+
+Table appointments {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  branch_id uuid [ref: > branches.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  dentist_id uuid [ref: > users.id, not null]
+  chair_id uuid [ref: > chairs.id, not null]
+  start_time timestamptz [not null]
+  end_time timestamptz [not null]
+  status text [not null]
+  encounter_id uuid
+}
+
+Table encounters {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  branch_id uuid [ref: > branches.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  appointment_id uuid [ref: > appointments.id]
+  dentist_id uuid [ref: > users.id, not null]
+  status text [not null, note: 'open | approved | closed']
+}
+
+Table clinical_notes {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  encounter_id uuid [ref: > encounters.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  author_id uuid [ref: > users.id, not null]
+  status text [not null, note: 'draft | approved | amended']
+  current_version integer [not null]
+  content text [not null]
+}
+
+Table clinical_note_versions {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  clinical_note_id uuid [ref: > clinical_notes.id, not null]
+  version_number integer [not null]
+  content text [not null]
+  change_reason text
+}
+
+Table odontograms {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  scheme text [not null, default: 'FDI']
+  dentition_type text [not null, default: 'permanent']
+}
+
+Table tooth_findings {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  odontogram_id uuid [ref: > odontograms.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  tooth_number text [not null, note: 'FDI 11-48 / 51-85']
+  condition text [not null]
+  surfaces jsonb [not null]
+}
+
+Table procedure_templates {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  code text [not null]
+  default_price numeric(18,4) [not null]
+  current_version_number integer [not null]
+}
+
+Table procedure_template_versions {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  template_id uuid [ref: > procedure_templates.id, not null]
+  version_number integer [not null]
+  default_price numeric(18,4) [not null]
+  materials_spec jsonb [not null]
+}
+
+Table treatment_plans {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  dentist_id uuid [ref: > users.id, not null]
+  status text [not null]
+}
+
+// Estimates only — NEVER deducts inventory or issues invoices
+Table treatment_plan_items {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  plan_id uuid [ref: > treatment_plans.id, not null]
+  template_id uuid [ref: > procedure_templates.id, not null]
+  template_version_id uuid [ref: > procedure_template_versions.id, not null]
+  estimated_unit_price numeric(18,4) [not null]
+  estimated_cost numeric(18,4) [not null]
+}
+
+// Separate Execution Entity — FEFO stock deduction & CostSnapshot happen ONLY on approval
+Table procedure_executions {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  branch_id uuid [ref: > branches.id, not null]
+  encounter_id uuid [ref: > encounters.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  plan_item_id uuid [ref: > treatment_plan_items.id]
+  template_id uuid [ref: > procedure_templates.id, not null]
+  template_version_id uuid [ref: > procedure_template_versions.id, not null]
+  dentist_id uuid [ref: > users.id, not null]
+  status text [not null, note: 'draft | approved | invoiced | reversed']
+  agreed_price numeric(18,4) [not null]
+  currency_code text [not null]
+  fx_snapshot_id uuid [ref: > fx_rate_snapshots.id]
+  reporting_price numeric(18,4) [not null]
+}
+
+Table materials {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  sku text [not null]
+  base_unit_code text [not null]
+  min_stock_level numeric(18,4) [not null]
+}
+
+Table purchase_invoices {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  supplier_id uuid [ref: > suppliers.id, not null]
+  currency_code text [not null]
+  fx_snapshot_id uuid [ref: > fx_rate_snapshots.id]
+  total_amount numeric(18,4) [not null]
+  reporting_total numeric(18,4) [not null]
+}
+
+Table goods_receipts {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  purchase_invoice_id uuid [ref: > purchase_invoices.id, not null]
+  status text [not null, note: 'draft | approved']
+}
+
+Table lots {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  material_id uuid [ref: > materials.id, not null]
+  goods_receipt_id uuid [ref: > goods_receipts.id]
+  lot_number text [not null]
+  expiry_date text [not null]
+  initial_base_qty numeric(18,4) [not null]
+  remaining_base_qty numeric(18,4) [not null]
+  unit_cost_original numeric(18,6) [not null]
+  unit_cost_reporting numeric(18,6) [not null]
+  status text [not null]
+}
+
+Table stock_movements {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  material_id uuid [ref: > materials.id, not null]
+  lot_id uuid [ref: > lots.id, not null]
+  movement_type text [not null]
+  quantity_base numeric(18,4) [not null]
+  unit_cost_reporting numeric(18,6) [not null]
+  total_cost_reporting numeric(18,4) [not null]
+}
+
+Table material_consumptions {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  execution_id uuid [ref: > procedure_executions.id, not null]
+  material_id uuid [ref: > materials.id, not null]
+  lot_id uuid [ref: > lots.id, not null]
+  stock_movement_id uuid [ref: > stock_movements.id, not null, unique]
+  consumption_type text [not null, default: 'THERAPEUTIC']
+  quantity_base numeric(18,4) [not null]
+  total_cost_reporting numeric(18,4) [not null]
+}
+
+Table exchange_rates {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  from_currency text [not null]
+  to_currency text [not null]
+  rate numeric(18,6) [not null]
+  is_active boolean [not null]
+}
+
+Table fx_rate_snapshots {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  from_currency text [not null]
+  to_currency text [not null]
+  rate numeric(18,6) [not null]
+  source text [not null]
+  captured_at timestamptz [not null]
+}
+
+Table patient_invoices {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  currency_code text [not null]
+  fx_snapshot_id uuid [ref: > fx_rate_snapshots.id, not null]
+  total_amount numeric(18,4) [not null]
+  paid_amount numeric(18,4) [not null]
+  balance_due numeric(18,4) [not null]
+  reporting_total numeric(18,4) [not null]
+}
+
+Table credit_notes {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  invoice_id uuid [ref: > patient_invoices.id, not null]
+  fx_snapshot_id uuid [ref: > fx_rate_snapshots.id, not null]
+  amount numeric(18,4) [not null]
+  reporting_amount numeric(18,4) [not null]
+}
+
+Table cash_accounts {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  currency_code text [not null, note: 'USD | SYP separated']
+  current_balance numeric(18,4) [not null]
+}
+
+Table payments {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  invoice_id uuid [ref: > patient_invoices.id, not null]
+  cash_account_id uuid [ref: > cash_accounts.id, not null]
+  fx_snapshot_id uuid [ref: > fx_rate_snapshots.id, not null]
+  amount numeric(18,4) [not null]
+  reporting_amount numeric(18,4) [not null]
+}
+
+Table refunds {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  invoice_id uuid [ref: > patient_invoices.id, not null]
+  cash_account_id uuid [ref: > cash_accounts.id, not null]
+  fx_snapshot_id uuid [ref: > fx_rate_snapshots.id, not null]
+  amount numeric(18,4) [not null]
+  reporting_amount numeric(18,4) [not null]
+}
+
+Table cost_snapshots {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  execution_id uuid [ref: > procedure_executions.id, not null]
+  materials_cost numeric(18,4) [not null]
+  labor_cost numeric(18,4) [not null]
+  external_lab_cost numeric(18,4) [not null]
+  overhead_cost numeric(18,4) [not null]
+  depreciation_cost numeric(18,4) [not null]
+  total_actual_cost numeric(18,4) [not null]
+  net_revenue numeric(18,4) [not null]
+  profit numeric(18,4) [not null]
+  margin_percent numeric(18,2)
+  is_incomplete boolean [not null]
+  incomplete_reason text
+}
+
+// P2 Opt-In WhatsApp Appointment Reminders (decoupled from clinical & finance)
+Table notification_templates {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  channel text [not null, default: 'whatsapp']
+  code text [not null]
+  body_ar text [not null]
+  body_en text [not null]
+  is_active boolean [not null]
+}
+
+Table patient_notification_preferences {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  channel text [not null, default: 'whatsapp']
+  opt_in_status boolean [not null, default: false]
+  consent_recorded_at timestamptz
+  Indexes {
+    (clinic_id, patient_id, channel) [unique]
+  }
+}
+
+Table notification_jobs {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  appointment_id uuid [ref: > appointments.id, not null]
+  patient_id uuid [ref: > patients.id, not null]
+  template_id uuid [ref: > notification_templates.id, not null]
+  window_label text [not null]
+  scheduled_for timestamptz [not null]
+  idempotency_key text [not null]
+  status text [not null, note: 'QUEUED | SENT | FAILED | CANCELLED | SKIPPED']
+  Indexes {
+    (clinic_id, idempotency_key) [unique]
+  }
+}
+
+Table notification_delivery_logs {
+  id uuid [pk]
+  clinic_id uuid [ref: > clinics.id, not null]
+  job_id uuid [ref: > notification_jobs.id, not null]
+  provider_message_id text
+  attempt_no integer [not null]
+  response_code text [not null]
+  occurred_at timestamptz [not null]
+}
