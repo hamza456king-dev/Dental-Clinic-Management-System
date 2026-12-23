@@ -30,6 +30,7 @@ export const clinics = sqliteTable('clinics', {
   taxRatePercent: text('tax_rate_percent').notNull().default('0.00'),
   licenseKey: text('license_key'),
   inactivityLockMinutes: integer('inactivity_lock_minutes').notNull().default(15),
+  timezone: text('timezone').default('Asia/Kuwait'),
   createdAt: text('created_at').notNull().$defaultFn(nowIso),
 });
 
@@ -200,6 +201,8 @@ export const patients = sqliteTable(
     referralSource: text('referral_source'),
     primaryDentistId: text('primary_dentist_id').references(() => users.id),
     notes: text('notes'),
+    isSample: integer('is_sample', { mode: 'boolean' }).notNull().default(false),
+    archivedAt: text('archived_at'),
     isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
     createdAt: text('created_at').notNull().$defaultFn(nowIso),
   },
@@ -1039,3 +1042,141 @@ export const backupHistory = sqliteTable('backup_history', {
   verified: integer('verified', { mode: 'boolean' }).notNull().default(true),
   createdAt: text('created_at').notNull().$defaultFn(nowIso),
 });
+
+// ---------------------------------------------------------------------------
+// Price Book & Automatic Treatment Cost Estimation (Local-First)
+// ---------------------------------------------------------------------------
+export const priceBookItems = sqliteTable(
+  'price_book_items',
+  {
+    id: text('id').primaryKey().$defaultFn(uuid),
+    clinicId: text('clinic_id').references(() => clinics.id).notNull(),
+    code: text('code').notNull(),
+    name: text('name').notNull(),
+    nameAr: text('name_ar').notNull(),
+    category: text('category').notNull().default('material'), // treatment | material | lab | consumable
+    unit: text('unit').notNull().default('unit'),
+    packSize: text('pack_size').notNull().default('1'),
+    unitsPerPack: text('units_per_pack').notNull().default('1.0000'),
+    packPrice: text('pack_price').notNull().default('0.0000'),
+    unitCost: text('unit_cost').notNull().default('0.0000'),
+    salePrice: text('sale_price'),
+    currencyCode: text('currency_code').notNull().default('USD'),
+    supplierName: text('supplier_name'),
+    effectiveDate: text('effective_date').notNull(),
+    materialId: text('material_id').references(() => materials.id),
+    isSampleDefault: integer('is_sample_default', { mode: 'boolean' }).notNull().default(false),
+    isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
+    updatedBy: text('updated_by').references(() => users.id),
+    createdAt: text('created_at').notNull().$defaultFn(nowIso),
+    updatedAt: text('updated_at').notNull().$defaultFn(nowIso),
+  },
+  (t) => [uniqueIndex('price_book_clinic_code_idx').on(t.clinicId, t.code)],
+);
+
+export const costEstimatorSettings = sqliteTable(
+  'cost_estimator_settings',
+  {
+    id: text('id').primaryKey().$defaultFn(uuid),
+    clinicId: text('clinic_id').references(() => clinics.id).notNull(),
+    chairCostPerHour: text('chair_cost_per_hour').notNull().default('12.0000'),
+    dentistCostPerHour: text('dentist_cost_per_hour').notNull().default('25.0000'),
+    assistantCostPerHour: text('assistant_cost_per_hour').notNull().default('8.0000'),
+    includeChairTime: integer('include_chair_time', { mode: 'boolean' }).notNull().default(true),
+    includeStaffTime: integer('include_staff_time', { mode: 'boolean' }).notNull().default(false),
+    overheadMode: text('overhead_mode').notNull().default('percent'), // none | percent | fixed
+    overheadValue: text('overhead_value').notNull().default('10.0000'),
+    defaultTargetMarginPct: text('default_target_margin_pct').notNull().default('45.0000'),
+    roundingStep: text('rounding_step').notNull().default('0.0100'),
+    updatedAt: text('updated_at').notNull().$defaultFn(nowIso),
+  },
+  (t) => [uniqueIndex('cost_est_settings_clinic_idx').on(t.clinicId)],
+);
+
+export const costEstimateTemplates = sqliteTable(
+  'cost_estimate_templates',
+  {
+    id: text('id').primaryKey().$defaultFn(uuid),
+    clinicId: text('clinic_id').references(() => clinics.id).notNull(),
+    code: text('code').notNull(),
+    procedureType: text('procedure_type').notNull(), // rct | composite_filling | zirconia_crown | pfm_crown | custom
+    name: text('name').notNull(),
+    nameAr: text('name_ar').notNull(),
+    defaultMinutes: integer('default_minutes').notNull().default(45),
+    bomItemsJson: text('bom_items_json').notNull().default('[]'),
+    isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
+    updatedAt: text('updated_at').notNull().$defaultFn(nowIso),
+  },
+  (t) => [uniqueIndex('cost_est_tpl_clinic_code_idx').on(t.clinicId, t.code)],
+);
+
+export const costEstimates = sqliteTable('cost_estimates', {
+  id: text('id').primaryKey().$defaultFn(uuid),
+  clinicId: text('clinic_id').references(() => clinics.id).notNull(),
+  patientId: text('patient_id').references(() => patients.id),
+  treatmentPlanId: text('treatment_plan_id').references(() => treatmentPlans.id),
+  estimateNumber: text('estimate_number').notNull(),
+  title: text('title').notNull(),
+  toothNumber: text('tooth_number').notNull(),
+  arch: text('arch').notNull(), // upper | lower
+  toothType: text('tooth_type').notNull(), // molar | premolar | anterior | primary
+  canalsCount: integer('canals_count').notNull().default(1),
+  sealerType: text('sealer_type').notNull().default('bioceramic'), // bioceramic | epoxy | zoe
+  fillingSurfaces: text('filling_surfaces').notNull().default('MOD'), // O | MO | DO | MOD
+  crownType: text('crown_type').notNull().default('zirconia'), // zirconia | pfm | emax | none
+  currencyCode: text('currency_code').notNull().default('USD'),
+  fxRateSnapshot: text('fx_rate_snapshot').notNull().default('1.000000'),
+  directMaterialsCost: text('direct_materials_cost').notNull().default('0.0000'),
+  labCost: text('lab_cost').notNull().default('0.0000'),
+  consumablesCost: text('consumables_cost').notNull().default('0.0000'),
+  chairStaffCost: text('chair_staff_cost').notNull().default('0.0000'),
+  overheadCost: text('overhead_cost').notNull().default('0.0000'),
+  totalEstimatedCost: text('total_estimated_cost').notNull().default('0.0000'),
+  estimatedCostLow: text('estimated_cost_low').notNull().default('0.0000'),
+  estimatedCostHigh: text('estimated_cost_high').notNull().default('0.0000'),
+  targetMarginPct: text('target_margin_pct').notNull().default('45.0000'),
+  suggestedPatientPrice: text('suggested_patient_price').notNull().default('0.0000'),
+  approvedPatientPrice: text('approved_patient_price').notNull().default('0.0000'),
+  discountAmount: text('discount_amount').notNull().default('0.0000'),
+  taxPercent: text('tax_percent').notNull().default('0.0000'),
+  taxAmount: text('tax_amount').notNull().default('0.0000'),
+  netPatientTotal: text('net_patient_total').notNull().default('0.0000'),
+  estimatedProfit: text('estimated_profit').notNull().default('0.0000'),
+  estimatedMarginPct: text('estimated_margin_pct').notNull().default('0.0000'),
+  assumptionsJson: text('assumptions_json').notNull().default('[]'),
+  priceBookSnapshotAt: text('price_book_snapshot_at').notNull(),
+  status: text('status').notNull().default('saved'), // draft | saved | approved | executed
+  createdBy: text('created_by').references(() => users.id),
+  createdAt: text('created_at').notNull().$defaultFn(nowIso),
+  updatedAt: text('updated_at').notNull().$defaultFn(nowIso),
+});
+
+export const costEstimateItems = sqliteTable('cost_estimate_items', {
+  id: text('id').primaryKey().$defaultFn(uuid),
+  clinicId: text('clinic_id').references(() => clinics.id).notNull(),
+  estimateId: text('estimate_id').references(() => costEstimates.id).notNull(),
+  priceBookItemId: text('price_book_item_id').references(() => priceBookItems.id),
+  materialId: text('material_id').references(() => materials.id),
+  section: text('section').notNull(), // material | lab | consumable | time | overhead
+  procedureGroup: text('procedure_group').notNull(), // rct | composite_filling | zirconia_crown | pfm_crown | custom
+  name: text('name').notNull(),
+  nameAr: text('name_ar').notNull(),
+  unit: text('unit').notNull(),
+  quantity: text('quantity').notNull(),
+  unitCost: text('unit_cost').notNull(),
+  lineTotal: text('line_total').notNull(),
+  currencyCode: text('currency_code').notNull().default('USD'),
+  originalUnitCost: text('original_unit_cost').notNull(),
+  isManualOverride: integer('is_manual_override', { mode: 'boolean' }).notNull().default(false),
+  basisNote: text('basis_note'),
+  sortOrder: integer('sort_order').notNull().default(0),
+});
+
+export const ownerClaims = sqliteTable('owner_claims', {
+  id: text('id').primaryKey().$defaultFn(uuid),
+  clinicId: text('clinic_id').references(() => clinics.id).notNull(),
+  claimedByEmail: text('claimed_by_email').notNull(),
+  consumedAt: text('consumed_at').notNull().$defaultFn(nowIso),
+});
+
+

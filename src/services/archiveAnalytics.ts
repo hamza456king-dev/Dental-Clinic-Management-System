@@ -1,7 +1,9 @@
 import { sqlite } from '../db/index.ts';
 import { addDec, sumDec } from '../lib/decimal.ts';
+import { getOptionalEnv } from '../lib/env.ts';
 
 export const ALLOWED_TIMEZONES = new Set([
+  'Asia/Kuwait',
   'Asia/Damascus',
   'UTC',
   'Asia/Riyadh',
@@ -14,11 +16,11 @@ export const ALLOWED_TIMEZONES = new Set([
 
 export function resolveSafeTimezone(input?: string): string {
   if (input && ALLOWED_TIMEZONES.has(input)) return input;
-  return 'Asia/Damascus';
+  return 'Asia/Kuwait';
 }
 
 export function resolveServerClinicTimezone(): string {
-  return resolveSafeTimezone(process.env['DEFAULT_CLINIC_TIMEZONE']?.trim());
+  return resolveSafeTimezone(getOptionalEnv('DEFAULT_CLINIC_TIMEZONE') ?? undefined);
 }
 
 export interface CategoryMeta {

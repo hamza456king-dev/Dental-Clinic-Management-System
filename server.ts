@@ -16,7 +16,7 @@ import { notificationsRouter } from './src/routes/notifications.ts';
 import { archiveRouter } from './src/routes/archive.ts';
 import { patientFileRouter } from './src/routes/patientFile.ts';
 import { systemRouter } from './src/routes/system.ts';
-import { demoRouter } from './src/routes/demo.ts';
+import { costEstimatorRouter } from './src/routes/costEstimator.ts';
 
 dotenv.config();
 
@@ -110,7 +110,6 @@ async function startServer() {
     });
   });
 
-  app.use('/api/v1', demoRouter);
   app.use('/api/v1', setupRouter);
   app.use('/api/v1', clinicalRouter);
   app.use('/api/v1', financeInventoryRouter);
@@ -118,6 +117,7 @@ async function startServer() {
   app.use('/api/v1', archiveRouter);
   app.use('/api/v1', patientFileRouter);
   app.use('/api/v1', systemRouter);
+  app.use('/api/v1', costEstimatorRouter);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

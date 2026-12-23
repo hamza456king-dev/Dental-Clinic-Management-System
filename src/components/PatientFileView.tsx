@@ -43,6 +43,7 @@ import type {
   ToothHistoryEvent,
 } from '../types/clinic.ts';
 import { ErrorBoundary } from './ErrorBoundary.tsx';
+import { formatStatusLabel } from '../i18n/statusLabels.ts';
 import { apiFetch, apiJson } from '../lib/api.ts';
 
 const DentalOdontogram3D = lazy(() =>
@@ -128,6 +129,7 @@ function calcAge(dob: string | null): string {
   return `${Math.max(0, Math.floor(diff / (365.25 * 86400_000)))}`;
 }
 
+const kwDate=(s?:string|null)=>s?new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kuwait'}).format(new Date(s)):'';
 export function PatientFileView({
   lang,
   patientId,
@@ -216,7 +218,7 @@ export function PatientFileView({
   async function handleSaveMedical(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await apiJson(`/patients/${patientId}/medical-history`, 'POST', mhForm);
+      if (mhForm.bloodType && !['A+','A-','B+','B-','AB+','AB-','O+','O-'].includes(mhForm.bloodType.trim().toUpperCase())) { onToast('فصيلة الدم غير صالحة', 'error'); return; } await apiJson(`/patients/${patientId}/medical-history`, 'POST', mhForm);
       onToast(isAr ? 'تم حفظ نسخة جديدة من التاريخ الطبي.' : 'Saved new version of medical history.');
       await loadFile();
     } catch (err) {
@@ -342,24 +344,24 @@ export function PatientFileView({
 
   return (
     <div className="space-y-4 patient-print-area">
-      {/* Sticky Patient Header */}
-      <div className="sticky top-0 z-30 rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4 shadow-sm">
+      {/* Sticky Patient Header on sm+, static on mobile so it doesn't eat viewport */}
+      <div className="sm:sticky sm:top-0 z-30 rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={onBack}
-              className="print:hidden flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-main)] hover:border-[var(--color-primary)]"
+              className="print:hidden flex min-h-[44px] min-w-[44px] sm:h-9 sm:w-9 sm:min-h-0 sm:min-w-0 shrink-0 items-center justify-center rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] text-[var(--color-text-main)] hover:border-[var(--color-primary)]"
               title={isAr ? 'العودة لقائمة المرضى' : 'Back to patients'}
             >
               <BackIcon className="h-4 w-4" />
             </button>
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[var(--color-primary)] text-base font-bold text-white">
+            <div className="flex h-11 w-11 sm:h-12 sm:w-12 shrink-0 items-center justify-center rounded-xl bg-[var(--color-primary)] text-base font-bold text-white">
               {(patient.fullNameAr || patient.fullName).slice(0, 2)}
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h1 className="truncate text-lg font-bold text-[var(--color-text-main)]">
+                <h1 className="text-base sm:text-lg font-bold text-[var(--color-text-main)] break-words">
                   {isAr ? patient.fullNameAr : patient.fullName}
                 </h1>
                 <span className="font-mono text-xs font-semibold text-[var(--color-text-muted)]">
@@ -383,8 +385,8 @@ export function PatientFileView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 print:hidden">
-            <div className="text-end">
+          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 print:hidden">
+            <div className="text-start sm:text-end">
               <div className="text-[11px] text-[var(--color-text-muted)]">
                 {isAr ? 'الرصيد المستحق' : 'Balance Due'}
               </div>
@@ -399,7 +401,7 @@ export function PatientFileView({
             <button
               type="button"
               onClick={() => onNewAppointment(patient.id)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
             >
               <CalendarPlus className="h-4 w-4" />
               {isAr ? 'موعد جديد' : 'New Appointment'}
@@ -407,7 +409,7 @@ export function PatientFileView({
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs font-semibold text-[var(--color-text-main)]"
+              className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs font-semibold text-[var(--color-text-main)]"
             >
               <Printer className="h-4 w-4" />
               {isAr ? 'طباعة' : 'Print'}
@@ -438,7 +440,7 @@ export function PatientFileView({
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                className={`inline-flex min-h-[44px] sm:min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
                   active
                     ? 'bg-[var(--color-primary)] text-white shadow-sm'
                     : 'text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text-main)]'
@@ -455,7 +457,7 @@ export function PatientFileView({
       {/* TAB 1: OVERVIEW */}
       {activeTab === 'overview' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 min-[360px]:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
               <div className="text-xs text-[var(--color-text-muted)]">{isAr ? 'عدد الزيارات' : 'Visits'}</div>
               <div className="mt-1 font-mono text-2xl font-bold text-[var(--color-text-main)] tabular-nums">{summary.visitCount}</div>
@@ -490,7 +492,7 @@ export function PatientFileView({
                       {item.subtitle && <div className="mt-0.5 text-[var(--color-text-muted)]">{item.subtitle}</div>}
                     </div>
                     <span className="shrink-0 font-mono text-[11px] text-[var(--color-text-muted)] tabular-nums">
-                      {item.date.slice(0, 10)}
+                      {kwDate(item.date)}
                     </span>
                   </div>
                 ))}
@@ -504,7 +506,7 @@ export function PatientFileView({
                   {isAr ? 'فتح المخطط 3D' : 'Open 3D Chart'}
                 </button>
               </div>
-              <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <div className="mt-3 grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 gap-2">
                 {data.toothFindings.length === 0 ? (
                   <div className="col-span-full py-6 text-center text-xs text-[var(--color-text-muted)]">
                     {isAr ? 'لا توجد ملاحظات مسجلة بعد.' : 'No findings recorded yet.'}
@@ -575,7 +577,7 @@ export function PatientFileView({
                     timelineFilter === t ? 'bg-[var(--color-primary)] text-white' : 'bg-[var(--color-surface-subtle)] text-[var(--color-text-muted)]'
                   }`}
                 >
-                  {t}
+                  {isAr?({all:'الكل',procedure:'إجراء',appointment:'موعد',note:'ملاحظة',prescription:'وصفة',attachment:'مرفق',invoice:'فاتورة',payment:'دفعة'}[t]||t):t}
                 </button>
               ))}
             </div>
@@ -600,7 +602,7 @@ export function PatientFileView({
                       {item.subtitle && <div className="mt-1 text-xs text-[var(--color-text-muted)]">{item.subtitle}</div>}
                     </div>
                     <div className="text-end shrink-0 font-mono text-[11px] tabular-nums">
-                      <div className="text-[var(--color-text-muted)]">{item.date.slice(0, 10)}</div>
+                      <div className="text-[var(--color-text-muted)]">{kwDate(item.date)}</div>
                       {item.amount && <div className="font-bold text-[var(--color-text-main)]">${Number(item.amount).toFixed(2)}</div>}
                     </div>
                   </button>
@@ -623,32 +625,49 @@ export function PatientFileView({
 
       {/* TAB 4: EXECUTED PROCEDURES */}
       {activeTab === 'procedures' && (
-        <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 overflow-x-auto">
+        <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-5 overflow-hidden">
           <h3 className="mb-3 text-sm font-bold text-[var(--color-text-main)]">{isAr ? 'الإجراءات العلاجية المنفذة' : 'Executed Procedures'}</h3>
-          <table className="w-full text-start text-xs">
-            <thead>
-              <tr className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]">
-                <th className="py-2 text-start">{isAr ? 'التاريخ' : 'Date'}</th>
-                <th className="py-2 text-start">{isAr ? 'الإجراء' : 'Procedure'}</th>
-                <th className="py-2 text-start">{isAr ? 'السن' : 'Tooth'}</th>
-                <th className="py-2 text-start">{isAr ? 'الطبيب' : 'Doctor'}</th>
-                <th className="py-2 text-start">{isAr ? 'الحالة' : 'Status'}</th>
-                <th className="py-2 text-end">{isAr ? 'القيمة' : 'Fee'}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--color-border)]">
-              {data.procedureExecutions.map((ex) => (
-                <tr key={ex.id}>
-                  <td className="py-2.5 font-mono tabular-nums">{(ex.performedAt || ex.approvedAt || '').slice(0, 10) || '—'}</td>
-                  <td className="py-2.5 font-semibold">{isAr ? ex.templateNameAr : ex.templateName}</td>
-                  <td className="py-2.5 font-mono text-[var(--color-primary)]">{ex.toothNumber ? `#${ex.toothNumber}` : '—'}</td>
-                  <td className="py-2.5">{ex.dentistName}</td>
-                  <td className="py-2.5 font-mono">{ex.status}</td>
-                  <td className="py-2.5 text-end font-mono font-bold tabular-nums">${Number(ex.reportingPrice || ex.agreedPrice).toFixed(2)}</td>
+          <div className="md:hidden space-y-2.5">
+            {data.procedureExecutions.map((ex) => (
+              <div key={ex.id} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-3 text-xs space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <span className="font-semibold text-[var(--color-text-main)]">{isAr ? ex.templateNameAr : ex.templateName}</span>
+                  <span className="font-mono font-bold tabular-nums shrink-0">${Number(ex.reportingPrice || ex.agreedPrice).toFixed(2)}</span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--color-text-muted)]">
+                  <span>{ex.dentistName} {ex.toothNumber ? `· #${ex.toothNumber}` : ''}</span>
+                  <span className="font-medium text-[var(--color-text-main)]">{formatStatusLabel(ex.status, lang)}</span>
+                </div>
+                <div className="font-mono text-[11px] text-[var(--color-text-muted)]">{(ex.performedAt || ex.approvedAt || '').slice(0, 10) || '—'}</div>
+              </div>
+            ))}
+          </div>
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full min-w-[600px] text-start text-xs">
+              <thead>
+                <tr className="border-b border-[var(--color-border)] text-[var(--color-text-muted)]">
+                  <th className="py-2 text-start whitespace-nowrap">{isAr ? 'التاريخ' : 'Date'}</th>
+                  <th className="py-2 text-start">{isAr ? 'الإجراء' : 'Procedure'}</th>
+                  <th className="py-2 text-start whitespace-nowrap">{isAr ? 'السن' : 'Tooth'}</th>
+                  <th className="py-2 text-start">{isAr ? 'الطبيب' : 'Doctor'}</th>
+                  <th className="py-2 text-start whitespace-nowrap">{isAr ? 'الحالة' : 'Status'}</th>
+                  <th className="py-2 text-end whitespace-nowrap">{isAr ? 'القيمة' : 'Fee'}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[var(--color-border)]">
+                {data.procedureExecutions.map((ex) => (
+                  <tr key={ex.id}>
+                    <td className="py-2.5 font-mono tabular-nums whitespace-nowrap">{(ex.performedAt || ex.approvedAt || '').slice(0, 10) || '—'}</td>
+                    <td className="py-2.5 font-semibold">{isAr ? ex.templateNameAr : ex.templateName}</td>
+                    <td className="py-2.5 font-mono text-[var(--color-primary)] whitespace-nowrap">{ex.toothNumber ? `#${ex.toothNumber}` : '—'}</td>
+                    <td className="py-2.5">{ex.dentistName}</td>
+                    <td className="py-2.5 font-medium whitespace-nowrap">{formatStatusLabel(ex.status, lang)}</td>
+                    <td className="py-2.5 text-end font-mono font-bold tabular-nums whitespace-nowrap">${Number(ex.reportingPrice || ex.agreedPrice).toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 
@@ -664,7 +683,7 @@ export function PatientFileView({
               <section key={plan.id} className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold text-[var(--color-text-main)]">{plan.title}</h3>
-                  <span className="font-mono text-xs text-[var(--color-primary)]">{plan.status}</span>
+                  <span className="text-xs font-medium text-[var(--color-primary)]">{formatStatusLabel(plan.status, lang)}</span>
                 </div>
                 <div className="mt-3 space-y-2">
                   {plan.items.map((it) => (
@@ -719,7 +738,7 @@ export function PatientFileView({
               </select>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
               {[
                 ['diabetes', isAr ? 'سكري' : 'Diabetes'],
                 ['hypertension', isAr ? 'ضغط دم' : 'Hypertension'],
@@ -798,10 +817,10 @@ export function PatientFileView({
                   </div>
                 ))}
               </div>
-              <form onSubmit={handleAddMedication} className="grid grid-cols-3 gap-2">
-                <input value={newMed.medicationName} onChange={(e) => setNewMed((s) => ({ ...s, medicationName: e.target.value }))} placeholder={isAr ? 'الدواء' : 'Drug'} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 py-1.5 text-xs" />
-                <input value={newMed.dosage} onChange={(e) => setNewMed((s) => ({ ...s, dosage: e.target.value }))} placeholder={isAr ? 'الجرعة' : 'Dose'} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 py-1.5 text-xs" />
-                <button type="submit" className="rounded-xl bg-[var(--color-primary)] px-3 py-1.5 text-xs font-semibold text-white">{isAr ? 'إضافة' : 'Add'}</button>
+              <form onSubmit={handleAddMedication} className="grid grid-cols-1 min-[430px]:grid-cols-3 gap-2">
+                <input value={newMed.medicationName} onChange={(e) => setNewMed((s) => ({ ...s, medicationName: e.target.value }))} placeholder={isAr ? 'الدواء' : 'Drug'} className="min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 py-2 text-xs" />
+                <input value={newMed.dosage} onChange={(e) => setNewMed((s) => ({ ...s, dosage: e.target.value }))} placeholder={isAr ? 'الجرعة' : 'Dose'} className="min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 py-2 text-xs" />
+                <button type="submit" className="min-h-[44px] sm:min-h-[34px] rounded-xl bg-[var(--color-primary)] px-3 py-1.5 text-xs font-semibold text-white">{isAr ? 'إضافة' : 'Add'}</button>
               </form>
             </section>
           </div>
@@ -810,9 +829,9 @@ export function PatientFileView({
 
       {/* TAB 7: RADIOLOGY & PHOTOS (LOCAL DISK + ZOOM/PAN/ROTATE + COMPARE) */}
       {activeTab === 'radiology' && (
-        <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 space-y-4">
+        <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-end gap-3 border-b border-[var(--color-border)] pb-4">
-            <select value={attCategory} onChange={(e) => setAttCategory(e.target.value)} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs">
+            <select value={attCategory} onChange={(e) => setAttCategory(e.target.value)} className="w-full sm:w-auto min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs">
               <option value="panoramic">{isAr ? 'بانوراما' : 'Panoramic'}</option>
               <option value="periapical">{isAr ? 'ذروية' : 'Periapical'}</option>
               <option value="bitewing">{isAr ? 'جناحية' : 'Bitewing'}</option>
@@ -820,9 +839,9 @@ export function PatientFileView({
               <option value="extraoral">{isAr ? 'صورة خارج الفم' : 'Extraoral'}</option>
               <option value="document">{isAr ? 'مستند PDF' : 'PDF Document'}</option>
             </select>
-            <input value={attTooth} onChange={(e) => setAttTooth(e.target.value)} placeholder={isAr ? 'رقم السن (اختياري)' : 'Tooth #'} className="w-28 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs" />
-            <input value={attNotes} onChange={(e) => setAttNotes(e.target.value)} placeholder={isAr ? 'ملاحظات الأشعة...' : 'Notes...'} className="flex-1 min-w-[160px] rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs" />
-            <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white">
+            <input value={attTooth} onChange={(e) => setAttTooth(e.target.value)} placeholder={isAr ? 'رقم السن (اختياري)' : 'Tooth #'} className="w-full sm:w-28 min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs" />
+            <input value={attNotes} onChange={(e) => setAttNotes(e.target.value)} placeholder={isAr ? 'ملاحظات الأشعة...' : 'Notes...'} className="w-full sm:flex-1 sm:min-w-[160px] rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs" />
+            <label className="cursor-pointer inline-flex w-full sm:w-auto justify-center min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white">
               <Upload className="h-3.5 w-3.5" />
               {isAr ? 'رفع ملف محلي' : 'Upload Local File'}
               <input type="file" accept="image/png,image/jpeg,image/webp,application/pdf" className="hidden" onChange={handleAttachmentUpload} />
@@ -880,11 +899,11 @@ export function PatientFileView({
           <form onSubmit={handleIssuePrescription} className="xl:col-span-5 rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 space-y-3 print:hidden">
             <h3 className="text-sm font-bold text-[var(--color-text-main)]">{isAr ? 'إصدار وصفة طبية جديدة' : 'Issue New Prescription'}</h3>
             {rxMeds.map((m, idx) => (
-              <div key={idx} className="grid grid-cols-2 gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-2.5">
-                <input value={m.name} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, name: e.target.value } : x))} placeholder={isAr ? 'اسم الدواء' : 'Medication'} className="col-span-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
-                <input value={m.dosage} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, dosage: e.target.value } : x))} placeholder={isAr ? 'الجرعة (500mg)' : 'Dosage'} className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
-                <input value={m.frequency} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, frequency: e.target.value } : x))} placeholder={isAr ? 'التكرار (كل 8 ساعات)' : 'Frequency'} className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
-                <input value={m.duration} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, duration: e.target.value } : x))} placeholder={isAr ? 'المدة (7 أيام)' : 'Duration'} className="col-span-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
+              <div key={idx} className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-2.5">
+                <input value={m.name} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, name: e.target.value } : x))} placeholder={isAr ? 'اسم الدواء' : 'Medication'} className="min-[430px]:col-span-2 min-w-0 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
+                <input value={m.dosage} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, dosage: e.target.value } : x))} placeholder={isAr ? 'الجرعة (500mg)' : 'Dosage'} className="min-w-0 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
+                <input value={m.frequency} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, frequency: e.target.value } : x))} placeholder={isAr ? 'التكرار (كل 8 ساعات)' : 'Frequency'} className="min-w-0 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
+                <input value={m.duration} onChange={(e) => setRxMeds((arr) => arr.map((x, i) => i === idx ? { ...x, duration: e.target.value } : x))} placeholder={isAr ? 'المدة (7 أيام)' : 'Duration'} className="min-[430px]:col-span-2 min-w-0 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs" />
               </div>
             ))}
             <button type="button" onClick={() => setRxMeds((a) => [...a, { name: '', dosage: '', frequency: '', duration: '' }])} className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--color-primary)]">
@@ -903,7 +922,7 @@ export function PatientFileView({
                   <div>
                     <div className="text-sm font-bold">{data.clinic?.nameAr || 'Dental Clinic OS'}</div>
                     <div className="text-[11px] text-[var(--color-text-muted)]">
-                      {rx.dentistName} · {rx.issuedAt.slice(0, 10)}
+                      {rx.dentistName} · {kwDate(rx.issuedAt)}
                     </div>
                   </div>
                   <button
@@ -931,7 +950,7 @@ export function PatientFileView({
                 {data.consents.map((c) => (
                   <div key={c.id} className="flex items-center justify-between py-1.5 text-xs">
                     <span className="inline-flex items-center gap-1.5"><CheckCircle2 className="h-3.5 w-3.5 text-[var(--color-success)]" /> {c.title}</span>
-                    <span className="font-mono text-[11px] text-[var(--color-text-muted)]">{c.signedAt.slice(0, 10)}</span>
+                    <span className="font-mono text-[11px] text-[var(--color-text-muted)]">{kwDate(c.signedAt)}</span>
                   </div>
                 ))}
               </div>
@@ -944,7 +963,7 @@ export function PatientFileView({
       {/* TAB 9: BILLING */}
       {activeTab === 'billing' && (
         <div className="space-y-4">
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
             <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
               <div className="text-xs text-[var(--color-text-muted)]">{isAr ? 'إجمالي الفواتير' : 'Total Billed'}</div>
               <div className="mt-1 font-mono text-xl font-bold tabular-nums">${Number(summary.totalBilled).toFixed(2)}</div>
@@ -964,7 +983,7 @@ export function PatientFileView({
             {data.invoices.map((inv) => (
               <div key={inv.id} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-3.5 text-xs space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-mono font-bold">{inv.invoiceNumber} · <span className="font-normal text-[var(--color-text-muted)]">{inv.status}</span></div>
+                  <div className="font-mono font-bold">{inv.invoiceNumber} · <span className="font-sans font-normal text-[var(--color-text-muted)]">{formatStatusLabel(inv.status, lang)}</span></div>
                   <div className="font-mono tabular-nums">
                     ${Number(inv.totalAmount).toFixed(2)} ({isAr ? 'متبقٍ' : 'Due'}: ${Number(inv.balanceDue).toFixed(2)})
                   </div>
@@ -983,17 +1002,17 @@ export function PatientFileView({
 
       {/* Radiology Lightbox with Zoom / Rotate / Compare */}
       {lightboxAtt && (
-        <div className="fixed inset-0 z-[95] flex flex-col bg-slate-950/92 p-4 text-white">
-          <div className="flex items-center justify-between pb-3">
-            <div className="text-sm font-semibold">{lightboxAtt.fileName}</div>
-            <div className="flex items-center gap-2">
-              <button type="button" onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))} className="rounded-lg bg-white/10 p-2"><ZoomOut className="h-4 w-4" /></button>
-              <button type="button" onClick={() => setZoom((z) => Math.min(3.5, z + 0.25))} className="rounded-lg bg-white/10 p-2"><ZoomIn className="h-4 w-4" /></button>
-              <button type="button" onClick={() => setRotation((r) => (r + 90) % 360)} className="rounded-lg bg-white/10 p-2"><RotateCw className="h-4 w-4" /></button>
-              <button type="button" onClick={() => { setLightboxAtt(null); setCompareAtt(null); }} className="rounded-lg bg-white/15 p-2"><X className="h-4 w-4" /></button>
+        <div className="fixed inset-0 z-[95] flex flex-col bg-slate-950/92 p-3 sm:p-4 text-white">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
+            <div className="min-w-0 truncate text-sm font-semibold">{lightboxAtt.fileName}</div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button type="button" onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg bg-white/10 p-2"><ZoomOut className="h-4 w-4" /></button>
+              <button type="button" onClick={() => setZoom((z) => Math.min(3.5, z + 0.25))} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg bg-white/10 p-2"><ZoomIn className="h-4 w-4" /></button>
+              <button type="button" onClick={() => setRotation((r) => (r + 90) % 360)} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg bg-white/10 p-2"><RotateCw className="h-4 w-4" /></button>
+              <button type="button" onClick={() => { setLightboxAtt(null); setCompareAtt(null); }} className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg bg-white/15 p-2"><X className="h-4 w-4" /></button>
             </div>
           </div>
-          <div className="flex flex-1 items-center justify-center gap-4 overflow-hidden">
+          <div className="flex flex-1 flex-col md:flex-row items-center justify-center gap-4 overflow-auto">
             <img
               src={`/api/v1/attachments/${lightboxAtt.id}/file`}
               alt={lightboxAtt.fileName}
@@ -1004,7 +1023,7 @@ export function PatientFileView({
               <img
                 src={`/api/v1/attachments/${compareAtt.id}/file`}
                 alt={compareAtt.fileName}
-                className="max-h-full max-w-[45%] object-contain border-s border-white/20 ps-4"
+                className="max-h-full max-w-full md:max-w-[45%] object-contain border-t md:border-t-0 md:border-s border-white/20 pt-3 md:pt-0 md:ps-4"
               />
             )}
           </div>

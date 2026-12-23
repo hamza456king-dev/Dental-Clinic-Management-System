@@ -11,6 +11,15 @@ import {
 } from '../services/demoSandbox.ts';
 import { createRateLimiter } from '../middleware/rateLimit.ts';
 import { resolveServerClinicTimezone } from '../services/archiveAnalytics.ts';
+import {
+  getLocalTodayDateStr,
+  isValidFdiTooth,
+  isValidPhone,
+  isWithinLength,
+  normalizeNameForCompare,
+  normalizePhoneForCompare,
+  TEXT_LIMITS,
+} from '../lib/validation.ts';
 
 interface DemoRequest extends Request {
   demoSession?: DemoSandboxState;
@@ -135,10 +144,36 @@ demoRouter.delete('/demo/session', requireDemoSession, (req: DemoRequest, res) =
 // Interactive Demo CRUD actions (strictly inside isolated memory sandbox — never touches PostgreSQL public!)
 demoRouter.post('/demo/actions/patient', requireDemoSession, (req: DemoRequest, res) => {
   const state = req.demoSession!;
-  const { fullNameAr, phone } = req.body as { fullNameAr?: string; phone?: string };
+  const { fullNameAr, phone, allowDuplicate } = req.body as {
+    fullNameAr?: string;
+    phone?: string;
+    allowDuplicate?: boolean;
+  };
   if (!fullNameAr?.trim() || !phone?.trim()) {
-    res.status(400).json({ error: 'الاسم الكامل ورقم الهاتف مطلوبان' });
+    res.status(400).json({ error: 'الاسم الكامل ورقم الهاتف مطلوبان.' });
     return;
+  }
+  if (!isWithinLength(fullNameAr, TEXT_LIMITS.shortName)) {
+    res.status(400).json({ error: 'الاسم يتجاوز الطول المسموح.' });
+    return;
+  }
+  if (!isValidPhone(phone)) {
+    res.status(400).json({ error: 'INVALID_PHONE:رقم الهاتف غير صالح. استخدم أرقاماً فقط (6 إلى 16 خانة).' });
+    return;
+  }
+  if (!allowDuplicate) {
+    const normName = normalizeNameForCompare(fullNameAr);
+    const normPhone = normalizePhoneForCompare(phone);
+    const dup = state.patients.find(
+      (p) => normalizeNameForCompare(p.fullNameAr) === normName && normalizePhoneForCompare(p.phone) === normPhone,
+    );
+    if (dup) {
+      res.status(409).json({
+        error: 'DUPLICATE_PATIENT:يوجد مريض مسجّل بنفس الاسم ورقم الهاتف في البيئة التجريبية.',
+        code: 'DUPLICATE_PATIENT',
+      });
+      return;
+    }
   }
   const id = `demo-pat-${Date.now()}`;
   const fileNumber = `D-${1001 + state.patients.length}`;
@@ -156,9 +191,15 @@ demoRouter.post('/demo/actions/patient', requireDemoSession, (req: DemoRequest, 
     medicalHistory: null,
   };
   state.patients.unshift(patient);
+  const nextAudSeq = state.auditLogs.length + 1;
   state.auditLogs.unshift({
-    id: `demo-aud-${Date.now()}`,
+    id: `demo-aud-${String(nextAudSeq).padStart(4, '0')}`,
+    chainSeq: nextAudSeq,
     actorEmail: state.staff[0].email,
+    actorName: state.staff[0].fullName,
+    actorNameAr: state.staff[0].fullNameAr,
+    actorRole: state.staff[0].role,
+    isDemo: true,
     action: 'DEMO_PATIENT_CREATED',
     entityType: 'patient',
     entityId: id,
@@ -183,32 +224,52 @@ demoRouter.post('/demo/actions/execution', requireDemoSession, (req: DemoRequest
   const encId = `demo-enc-${Date.now()}`;
   const price = tpl.defaultPrice;
 
+  if (toothNumber && !isValidFdiTooth(toothNumber)) {
+    res.status(400).json({ error: 'INVALID_TOOTH_NUMBER:رقم السن غير صالح وفق ترقيم FDI (11–48 أو 51–85).' });
+    return;
+  }
+
   // Deduct 0.5g from earliest valid non-expired Composite lot (FEFO inside Demo!)
-  const todayStr = nowIso.slice(0, 10);
+  const todayStr = getLocalTodayDateStr();
   const compLots = state.lots
-    .filter((l) => l.materialId === 'demo-mat-comp' && l.expiryDate >= todayStr && cmpDec(l.remainingBaseQty, '0') > 0)
+    .filter(
+      (l) =>
+        l.materialId === 'demo-mat-comp' &&
+        l.status === 'active' &&
+        l.expiryDate >= todayStr &&
+        cmpDec(l.remainingBaseQty, '0') > 0,
+    )
     .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
-  if (compLots.length > 0) {
-    compLots[0].remainingBaseQty = subDec(compLots[0].remainingBaseQty, '0.5000', 4);
-    state.movements.unshift({
-      id: `demo-mov-${Date.now()}`,
-      materialId: 'demo-mat-comp',
-      lotId: compLots[0].id,
-      movementType: 'consumption',
-      quantityBase: '-0.5000',
-      unitCostReporting: compLots[0].unitCostReporting,
-      totalCostReporting: mulDec('0.5000', compLots[0].unitCostReporting, 4),
-      referenceType: 'procedure_execution',
-      reason: `خصم FEFO تجريبي — ${tpl.nameAr}`,
-      createdAt: nowIso,
+  const totalValidComp = sumDec(
+    compLots.map((l) => l.remainingBaseQty),
+    4,
+  );
+  if (cmpDec(totalValidComp, '0.5000') < 0) {
+    res.status(409).json({
+      error: 'INSUFFICIENT_VALID_STOCK:المخزون الصالح من الكمبوزيت غير كافٍ (يُمنع الخصم من الدفعات المنتهية الصلاحية).',
+      code: 'INSUFFICIENT_VALID_STOCK',
     });
-    const compMat = state.materials.find((m) => m.id === 'demo-mat-comp');
-    if (compMat) {
-      compMat.availableValidQty = sumDec(
-        compLots.map((l) => l.remainingBaseQty),
-        4,
-      );
-    }
+    return;
+  }
+  compLots[0].remainingBaseQty = subDec(compLots[0].remainingBaseQty, '0.5000', 4);
+  state.movements.unshift({
+    id: `demo-mov-${Date.now()}`,
+    materialId: 'demo-mat-comp',
+    lotId: compLots[0].id,
+    movementType: 'consumption',
+    quantityBase: '-0.5000',
+    unitCostReporting: compLots[0].unitCostReporting,
+    totalCostReporting: mulDec('0.5000', compLots[0].unitCostReporting, 4),
+    referenceType: 'procedure_execution',
+    reason: `خصم FEFO تجريبي — ${tpl.nameAr}`,
+    createdAt: nowIso,
+  });
+  const compMat = state.materials.find((m) => m.id === 'demo-mat-comp');
+  if (compMat) {
+    compMat.availableValidQty = sumDec(
+      compLots.map((l) => l.remainingBaseQty),
+      4,
+    );
   }
 
   const totalCost = '31.5000';
@@ -281,11 +342,17 @@ demoRouter.post('/demo/actions/execution', requireDemoSession, (req: DemoRequest
     receivedAt: nowIso,
   });
   const usdBox = state.cashAccounts.find((c) => c.id === 'demo-cash-usd');
-  if (usdBox) usdBox.currentBalance = addDec(usdBox.currentBalance, price, 4);
+  if (usdBox && usdBox.currentBalance !== null) usdBox.currentBalance = addDec(usdBox.currentBalance, price, 4);
 
+  const nextExecAudSeq = state.auditLogs.length + 1;
   state.auditLogs.unshift({
-    id: `demo-aud-${Date.now()}`,
+    id: `demo-aud-${String(nextExecAudSeq).padStart(4, '0')}`,
+    chainSeq: nextExecAudSeq,
     actorEmail: doc.email,
+    actorName: doc.fullName,
+    actorNameAr: doc.fullNameAr,
+    actorRole: doc.role,
+    isDemo: true,
     action: 'DEMO_EXECUTION_APPROVED',
     entityType: 'procedure_execution',
     entityId: id,

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, CheckCircle2, Clock } from 'lucide-react';
 import type {
   Lang,
@@ -11,6 +11,7 @@ import { formatMoney, t } from '../i18n/translations.ts';
 
 interface OdontogramProps {
   lang: Lang;
+  patientId?: string;
   findings: ToothFinding[];
   plannedItems?: TreatmentPlanItem[];
   executions?: ProcedureExecution[];
@@ -44,6 +45,7 @@ const SURFACES = ['M', 'O', 'D', 'B', 'L'];
 
 export function Odontogram({
   lang,
+  patientId,
   findings,
   plannedItems = [],
   executions = [],
@@ -58,6 +60,24 @@ export function Odontogram({
   const [surfaces, setSurfaces] = useState<string[]>(existing?.surfaces ?? []);
   const [notes, setNotes] = useState<string>(existing?.notes ?? '');
   const [saving, setSaving] = useState(false);
+
+  // Reset transient tooth selection and editor strictly whenever switching patients
+  useEffect(() => {
+    setDentition('permanent');
+    setSelectedTooth('16');
+    const f = findings.find((x) => x.toothNumber === '16');
+    setCondition(f?.condition ?? 'healthy');
+    setSurfaces(f?.surfaces ?? []);
+    setNotes(f?.notes ?? '');
+  }, [patientId]);
+
+  // Keep selected tooth editor aligned when findings reload (e.g. after execution approval)
+  useEffect(() => {
+    const f = findings.find((x) => x.toothNumber === selectedTooth);
+    setCondition(f?.condition ?? 'healthy');
+    setSurfaces(f?.surfaces ?? []);
+    setNotes(f?.notes ?? '');
+  }, [findings, selectedTooth]);
 
   const selectTooth = (toothNum: string) => {
     setSelectedTooth(toothNum);
@@ -98,30 +118,35 @@ export function Odontogram({
   const selectedExecs = executions.filter((e) => e.toothNumber === selectedTooth && e.status !== 'reversed');
 
   const renderArchRow = (teeth: string[]) => (
-    <div dir="ltr" className="grid grid-cols-8 sm:grid-cols-16 gap-1.5">
-      {teeth.map((num) => {
-        const f = findings.find((x) => x.toothNumber === num);
-        const condObj = CONDITIONS.find((c) => c.code === (f?.condition ?? 'healthy')) ?? CONDITIONS[0];
-        const plannedCount = plannedItems.filter((p) => p.toothNumber === num && p.status === 'planned').length;
-        const completedCount = executions.filter(
-          (e) => e.toothNumber === num && (e.status === 'approved' || e.status === 'invoiced'),
-        ).length;
-        const isSelected = selectedTooth === num;
-        return (
-          <button
-            key={num}
-            type="button"
-            onClick={() => selectTooth(num)}
-            className={`relative flex flex-col items-center justify-between rounded-lg border p-1.5 transition-all ${condObj.fill} ${
-              isSelected
-                ? 'ring-2 ring-[#1686D9] border-[#1686D9]'
-                : plannedCount > 0 && completedCount === 0
-                  ? 'border-dashed border-[#35B6D2]'
-                  : 'hover:border-[#1686D9]/60'
-            }`}
-          >
-            <div className="w-full flex items-center justify-between gap-0.5">
-              <span className="font-mono text-[11px] font-semibold tabular-nums">{num}</span>
+    <div dir="ltr" className="overflow-x-auto pb-2 -mx-1 px-1">
+      <div
+        className={`grid gap-1.5 ${
+          dentition === 'permanent' ? 'min-w-[760px] grid-cols-16' : 'min-w-[480px] grid-cols-10'
+        }`}
+      >
+        {teeth.map((num) => {
+          const f = findings.find((x) => x.toothNumber === num);
+          const condObj = CONDITIONS.find((c) => c.code === (f?.condition ?? 'healthy')) ?? CONDITIONS[0];
+          const plannedCount = plannedItems.filter((p) => p.toothNumber === num && p.status === 'planned').length;
+          const completedCount = executions.filter(
+            (e) => e.toothNumber === num && (e.status === 'approved' || e.status === 'invoiced'),
+          ).length;
+          const isSelected = selectedTooth === num;
+          return (
+            <button
+              key={num}
+              type="button"
+              onClick={() => selectTooth(num)}
+              className={`relative flex min-w-[44px] min-h-[58px] flex-col items-center justify-between rounded-lg border p-1.5 transition-all ${condObj.fill} ${
+                isSelected
+                  ? 'ring-2 ring-[#1686D9] border-[#1686D9]'
+                  : plannedCount > 0 && completedCount === 0
+                    ? 'border-dashed border-[#35B6D2]'
+                    : 'hover:border-[#1686D9]/60'
+              }`}
+            >
+              <div className="w-full flex items-center justify-between gap-0.5">
+                <span className="font-mono text-[11px] font-semibold tabular-nums">{num}</span>
               <span className="flex items-center gap-0.5">
                 {plannedCount > 0 && (
                   <Clock
@@ -140,12 +165,13 @@ export function Odontogram({
             <svg viewBox="0 0 24 24" className="h-5 w-5 my-0.5 opacity-80" fill="none" stroke="currentColor" strokeWidth="1.6">
               <path d="M7 5c1.5-1.5 3.5-1 5 0 1.5-1 3.5-1.5 5 0 1.8 1.8 1.5 5 .5 8-.6 1.8-1 4.5-1.8 6-.5.9-1.5.5-2-1.5-.4-1.5-1-2.5-1.7-2.5s-1.3 1-1.7 2.5c-.5 2-1.5 2.4-2 1.5-.8-1.5-1.2-4.2-1.8-6-1-3-1.3-6.2.5-8z" />
             </svg>
-            <span className="text-[10px] truncate max-w-full">
-              {f && f.condition !== 'healthy' ? (lang === 'ar' ? condObj.ar : condObj.en) : '—'}
-            </span>
-          </button>
-        );
-      })}
+              <span className="text-[10px] truncate max-w-full">
+                {f && f.condition !== 'healthy' ? (lang === 'ar' ? condObj.ar : condObj.en) : '—'}
+              </span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 
@@ -167,14 +193,14 @@ export function Odontogram({
           </div>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-[#F1F8FC] border border-[#DCEAF3] rounded-lg">
+        <div className="flex max-w-full overflow-x-auto items-center gap-1 p-1 bg-[#F1F8FC] border border-[#DCEAF3] rounded-lg">
           <button
             type="button"
             onClick={() => {
               setDentition('permanent');
               selectTooth('16');
             }}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+            className={`min-h-[44px] sm:min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
               dentition === 'permanent' ? 'bg-white text-[#142D4E] shadow-xs border border-[#DCEAF3]' : 'text-[#52677D]'
             }`}
           >
@@ -186,7 +212,7 @@ export function Odontogram({
               setDentition('primary');
               selectTooth('55');
             }}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+            className={`min-h-[44px] sm:min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
               dentition === 'primary' ? 'bg-white text-[#142D4E] shadow-xs border border-[#DCEAF3]' : 'text-[#52677D]'
             }`}
           >
@@ -196,20 +222,23 @@ export function Odontogram({
       </div>
 
       {/* Upper & Lower Dental Arches */}
-      <div className="rounded-xl border border-[#DCEAF3] bg-[#F1F8FC]/60 p-4 space-y-3">
-        <div className="text-[11px] font-medium text-[#52677D] text-center">
+      <div className="rounded-xl border border-[#DCEAF3] dark:border-slate-800 bg-[#F1F8FC]/60 dark:bg-slate-900 p-3 sm:p-4 space-y-3">
+        <div className="md:hidden text-[11px] text-[#52677D] dark:text-slate-400 text-center">
+          {lang === 'ar' ? 'اسحب أفقياً لعرض كامل القوس السني' : 'Swipe horizontally to view full dental arch'}
+        </div>
+        <div className="text-[11px] font-semibold text-[#142D4E] dark:text-slate-200 text-center">
           {lang === 'ar' ? 'الفك العلوي (يمين ← يسار)' : 'Maxillary Arch (Upper)'}
         </div>
         {renderArchRow(upper)}
-        <div className="border-t border-dashed border-[#DCEAF3] my-1" />
+        <div className="border-t border-dashed border-[#DCEAF3] dark:border-slate-700 my-1" />
         {renderArchRow(lower)}
-        <div className="text-[11px] font-medium text-[#52677D] text-center">
+        <div className="text-[11px] font-semibold text-[#142D4E] dark:text-slate-200 text-center">
           {lang === 'ar' ? 'الفك السفلي (يمين ← يسار)' : 'Mandibular Arch (Lower)'}
         </div>
       </div>
 
       {/* Selected Tooth Editor */}
-      <div className="rounded-xl border border-[#DCEAF3] bg-white p-4 space-y-4">
+      <div className="rounded-xl border border-[#DCEAF3] dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold text-[#142D4E]">
@@ -221,7 +250,7 @@ export function Odontogram({
             type="button"
             onClick={handleSave}
             disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1686D9] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
+            className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-lg bg-[#1686D9] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
           >
             <Check className="h-3.5 w-3.5" />
             <span>{saving ? '...' : t(lang, 'save')}</span>
@@ -229,7 +258,7 @@ export function Odontogram({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs font-medium text-[#52677D] mb-1.5">
               {lang === 'ar' ? 'الحالة السريرية' : 'Condition'}
             </label>
@@ -246,17 +275,17 @@ export function Odontogram({
             </select>
           </div>
 
-          <div>
+          <div className="min-w-0">
             <label className="block text-xs font-medium text-[#52677D] mb-1.5">
               {lang === 'ar' ? 'الأسطح السنية' : 'Surfaces'}
             </label>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {SURFACES.map((s) => (
                 <button
                   key={s}
                   type="button"
                   onClick={() => toggleSurface(s)}
-                  className={`h-9 w-9 rounded-lg border font-mono text-xs font-semibold transition-colors ${
+                  className={`min-h-[44px] min-w-[44px] sm:h-9 sm:w-9 sm:min-h-0 sm:min-w-0 rounded-lg border font-mono text-xs font-semibold transition-colors ${
                     surfaces.includes(s)
                       ? 'bg-[#1686D9] border-[#1686D9] text-white'
                       : 'bg-white border-[#DCEAF3] text-[#142D4E] hover:bg-[#EBF6FD]'

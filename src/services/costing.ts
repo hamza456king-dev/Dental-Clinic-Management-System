@@ -21,7 +21,10 @@ import {
   calculateMarginPercent,
   cmpDec,
   divDec,
+  formatFxRateDisplay,
   mulDec,
+  normalizeCurrencyDb,
+  roundCurrency,
   subDec,
   sumDec,
 } from '../lib/decimal.ts';
@@ -56,12 +59,41 @@ export async function recordAuditLog(
   });
 }
 
+export interface CapturedFxSnapshot {
+  snapshotId: string;
+  rate: string;
+  source: string;
+  operation: 'mul' | 'div';
+  divisorRate: string | null;
+  displayRate: string;
+  rateLabel: string;
+}
+
+export function extractCanonicalDivisorFromSource(source: string | null | undefined): string | null {
+  if (!source) return null;
+  const m = source.match(/^usd_base:([0-9]+(?:\.[0-9]+)?)\|/);
+  return m ? m[1] : null;
+}
+
+export function convertAmountWithFx(
+  amount: string | number,
+  fx: Pick<CapturedFxSnapshot, 'operation' | 'rate' | 'divisorRate'>,
+  targetCurrency = 'USD',
+  asDb4Decimals = true,
+): string {
+  const raw =
+    fx.operation === 'div' && fx.divisorRate && cmpDec(fx.divisorRate, '0') > 0
+      ? divDec(amount, fx.divisorRate, 6)
+      : mulDec(amount, fx.rate, 6);
+  return asDb4Decimals ? normalizeCurrencyDb(raw, targetCurrency) : roundCurrency(raw, targetCurrency);
+}
+
 export async function captureFxSnapshot(
   tx: DbExecutor,
   clinicId: string,
   fromCurrency: string,
   toCurrency: string,
-): Promise<{ snapshotId: string; rate: string; source: string } | null> {
+): Promise<CapturedFxSnapshot | null> {
   if (fromCurrency === toCurrency) {
     const [snap] = await tx
       .insert(fxRateSnapshots)
@@ -73,7 +105,59 @@ export async function captureFxSnapshot(
         source: 'identity_same_currency',
       })
       .returning();
-    return { snapshotId: snap.id, rate: '1.000000', source: snap.source };
+    return {
+      snapshotId: snap.id,
+      rate: '1.000000',
+      source: snap.source,
+      operation: 'mul',
+      divisorRate: null,
+      displayRate: '1.000000',
+      rateLabel: `1 ${fromCurrency} = 1 ${toCurrency}`,
+    };
+  }
+
+  // Canonical USD-base conversion:
+  // When converting into USD (e.g. SYP -> USD), always check active USD -> fromCurrency first
+  // and divide by that canonical rate (150,000 / 15,000 = 10.00) instead of multiplying by truncated 0.000067.
+  if (toCurrency === 'USD') {
+    const [activeInverse] = await tx
+      .select()
+      .from(exchangeRates)
+      .where(
+        and(
+          eq(exchangeRates.clinicId, clinicId),
+          eq(exchangeRates.fromCurrency, 'USD'),
+          eq(exchangeRates.toCurrency, fromCurrency),
+          eq(exchangeRates.isActive, true),
+        ),
+      )
+      .orderBy(desc(exchangeRates.effectiveAt))
+      .limit(1);
+
+    if (activeInverse && cmpDec(activeInverse.rate, '0') > 0) {
+      const approxRate = divDec('1', activeInverse.rate, 6);
+      const sourceTag = `usd_base:${activeInverse.rate}|${activeInverse.source}`;
+      const [snap] = await tx
+        .insert(fxRateSnapshots)
+        .values({
+          clinicId,
+          fromCurrency,
+          toCurrency,
+          rate: approxRate,
+          source: sourceTag,
+        })
+        .returning();
+
+      return {
+        snapshotId: snap.id,
+        rate: approxRate,
+        source: sourceTag,
+        operation: 'div',
+        divisorRate: activeInverse.rate,
+        displayRate: activeInverse.rate,
+        rateLabel: `1 USD = ${formatFxRateDisplay(activeInverse.rate)} ${fromCurrency}`,
+      };
+    }
   }
 
   const [activeRate] = await tx
@@ -105,7 +189,115 @@ export async function captureFxSnapshot(
     })
     .returning();
 
-  return { snapshotId: snap.id, rate: activeRate.rate, source: activeRate.source };
+  const rateLabel =
+    fromCurrency === 'USD'
+      ? `1 USD = ${formatFxRateDisplay(activeRate.rate)} ${toCurrency}`
+      : `1 ${fromCurrency} = ${formatFxRateDisplay(activeRate.rate)} ${toCurrency}`;
+
+  return {
+    snapshotId: snap.id,
+    rate: activeRate.rate,
+    source: activeRate.source,
+    operation: 'mul',
+    divisorRate: null,
+    displayRate: activeRate.rate,
+    rateLabel,
+  };
+}
+
+export async function reuseOrCaptureFxSnapshot(
+  tx: DbExecutor,
+  clinicId: string,
+  existingSnapshotId: string | null | undefined,
+  fromCurrency: string,
+  toCurrency: string,
+): Promise<CapturedFxSnapshot | null> {
+  if (fromCurrency === toCurrency) {
+    return captureFxSnapshot(tx, clinicId, fromCurrency, toCurrency);
+  }
+  if (existingSnapshotId) {
+    const [existing] = await tx
+      .select()
+      .from(fxRateSnapshots)
+      .where(and(eq(fxRateSnapshots.id, existingSnapshotId), eq(fxRateSnapshots.clinicId, clinicId)))
+      .limit(1);
+    if (existing && existing.fromCurrency === fromCurrency && existing.toCurrency === toCurrency) {
+      const divisor = extractCanonicalDivisorFromSource(existing.source);
+      if (divisor && cmpDec(divisor, '0') > 0) {
+        return {
+          snapshotId: existing.id,
+          rate: existing.rate,
+          source: existing.source,
+          operation: 'div',
+          divisorRate: divisor,
+          displayRate: divisor,
+          rateLabel: `1 USD = ${formatFxRateDisplay(divisor)} ${fromCurrency}`,
+        };
+      }
+      // If existing snapshot was legacy without usd_base tag, prefer current active inverse if it exists
+      // only when active canonical matches? No — if caller is goods receipt for a PO, check if inverse active rate matches rounded rate
+      const [activeInverse] = await tx
+        .select()
+        .from(exchangeRates)
+        .where(
+          and(
+            eq(exchangeRates.clinicId, clinicId),
+            eq(exchangeRates.fromCurrency, toCurrency),
+            eq(exchangeRates.toCurrency, fromCurrency),
+            eq(exchangeRates.isActive, true),
+          ),
+        )
+        .orderBy(desc(exchangeRates.effectiveAt))
+        .limit(1);
+      if (activeInverse && divDec('1', activeInverse.rate, 6) === existing.rate) {
+        return {
+          snapshotId: existing.id,
+          rate: existing.rate,
+          source: existing.source,
+          operation: 'div',
+          divisorRate: activeInverse.rate,
+          displayRate: activeInverse.rate,
+          rateLabel: `1 USD = ${formatFxRateDisplay(activeInverse.rate)} ${fromCurrency}`,
+        };
+      }
+      return {
+        snapshotId: existing.id,
+        rate: existing.rate,
+        source: existing.source,
+        operation: 'mul',
+        divisorRate: null,
+        displayRate: existing.rate,
+        rateLabel: `1 ${fromCurrency} = ${existing.rate} ${toCurrency}`,
+      };
+    }
+  }
+  return captureFxSnapshot(tx, clinicId, fromCurrency, toCurrency);
+}
+
+export function markExpiredLots(clinicId?: string): number {
+  const d = new Date();
+  const todayLocal = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (clinicId) {
+    const info = sqlite
+      .prepare(
+        `UPDATE lots
+         SET status = 'expired'
+         WHERE clinic_id = ?
+           AND status = 'active'
+           AND expiry_date < ?`,
+      )
+      .run(clinicId, todayLocal);
+    return info.changes;
+  }
+  const info = sqlite
+    .prepare(
+      `UPDATE lots
+       SET status = 'expired'
+       WHERE status = 'active'
+         AND expiry_date < ?`,
+    )
+    .run(todayLocal);
+  return info.changes;
 }
 
 /**
@@ -124,7 +316,10 @@ export async function allocateFefoAndConsume(
     overrideReason?: string;
   },
 ) {
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  // Automatically flag expired lots before computing valid FEFO allocations
+  markExpiredLots(params.clinicId);
 
   const [material] = await tx
     .select()
@@ -268,20 +463,44 @@ export async function allocateFefoAndConsume(
   if (cmpDec(remainingToConsume, '0') > 0) {
     if (!params.allowExceptionalOverride || !params.overrideReason?.trim()) {
       throw new Error(
-        `INSUFFICIENT_VALID_STOCK: المادة "${material.nameAr}" لا تملك رصيداً صالحاً كافياً (المتبقي المطلوب: ${remainingToConsume} ${material.baseUnitCode}).`,
+        `INSUFFICIENT_VALID_STOCK: المادة "${material.nameAr}" لا تملك رصيداً صالحاً كافياً (المتبقي المطلوب: ${remainingToConsume} ${material.baseUnitCode}). لا يُسمح بالخصم من دفعات منتهية الصلاحية.`,
       );
     }
 
-    const [fallbackLot] = await tx
-      .select()
-      .from(lots)
-      .where(and(eq(lots.clinicId, params.clinicId), eq(lots.materialId, params.materialId)))
-      .orderBy(asc(lots.createdAt))
-      .limit(1);
+    // Even with exceptional override, NEVER deduct from an expired lot!
+    const fallbackRows = sqlite
+      .prepare(
+        `SELECT id, remaining_base_qty, unit_cost_original, currency_code, unit_cost_reporting
+         FROM lots
+         WHERE clinic_id = ?
+           AND material_id = ?
+           AND status = 'active'
+           AND expiry_date >= ?
+         ORDER BY expiry_date ASC, created_at ASC
+         LIMIT 1`,
+      )
+      .all(params.clinicId, params.materialId, todayStr) as Array<{
+      id: string;
+      remaining_base_qty: string;
+      unit_cost_original: string;
+      currency_code: string;
+      unit_cost_reporting: string;
+    }>;
+    const fallbackLotRaw = fallbackRows[0];
 
-    if (!fallbackLot) {
-      throw new Error(`NO_LOT_FOR_OVERRIDE: لا توجد أي دفعة مسجلة للمادة "${material.nameAr}".`);
+    if (!fallbackLotRaw) {
+      throw new Error(
+        `INSUFFICIENT_VALID_STOCK: لا توجد أي دفعة صالحة (غير منتهية الصلاحية) للمادة "${material.nameAr}". تم منع الصرف من الدفعات المنتهية.`,
+      );
     }
+
+    const fallbackLot = {
+      id: fallbackLotRaw.id,
+      remainingBaseQty: fallbackLotRaw.remaining_base_qty,
+      unitCostOriginal: fallbackLotRaw.unit_cost_original,
+      currencyCode: fallbackLotRaw.currency_code,
+      unitCostReporting: fallbackLotRaw.unit_cost_reporting,
+    };
 
     const newRem = subDec(fallbackLot.remainingBaseQty, remainingToConsume, 4);
     await tx.update(lots).set({ remainingBaseQty: newRem }).where(eq(lots.id, fallbackLot.id));
@@ -353,15 +572,15 @@ export async function computeExecutionCostSnapshot(
     .from(externalServiceCases)
     .where(and(eq(externalServiceCases.clinicId, clinicId), eq(externalServiceCases.executionId, executionId)));
 
-  const materialsCost = sumDec(consumptions.map((c) => c.totalCostReporting), 4);
-  let laborCost = sumDec(staffTimes.map((s) => s.totalLaborCost), 4);
+  const materialsCost = normalizeCurrencyDb(sumDec(consumptions.map((c) => c.totalCostReporting), 4), 'USD');
+  let rawLaborCost = sumDec(staffTimes.map((s) => s.totalLaborCost), 4);
   const incompleteReasons: string[] = [];
 
   if (staffTimes.length === 0) {
     const [dentist] = await tx.select().from(users).where(eq(users.id, exec.dentistId)).limit(1);
     if (dentist && cmpDec(dentist.hourlyRate, '0') > 0) {
       const hours = divDec(exec.durationMinutes, 60, 6);
-      laborCost = mulDec(dentist.hourlyRate, hours, 4);
+      rawLaborCost = normalizeCurrencyDb(mulDec(dentist.hourlyRate, hours, 4), 'USD');
       await tx.insert(executionStaffTimes).values({
         clinicId,
         executionId,
@@ -370,34 +589,41 @@ export async function computeExecutionCostSnapshot(
         minutesWorked: exec.durationMinutes,
         hourlyRateSnapshot: dentist.hourlyRate,
         currencyCode: dentist.hourlyRateCurrency,
-        totalLaborCost: laborCost,
+        totalLaborCost: rawLaborCost,
       });
     } else {
       incompleteReasons.push('Missing dentist hourly rate for labor cost');
     }
   }
+  const laborCost = normalizeCurrencyDb(rawLaborCost, 'USD');
 
   const extFromCases = sumDec(extCases.map((e) => e.reportingCost), 4);
-  const externalLabCost = cmpDec(extFromCases, '0') > 0 ? extFromCases : exec.externalLabCost;
+  const externalLabCost = normalizeCurrencyDb(
+    cmpDec(extFromCases, '0') > 0 ? extFromCases : exec.externalLabCost,
+    'USD',
+  );
 
-  let overheadCost = exec.overheadCost;
-  if (cmpDec(overheadCost, '0') === 0) {
+  let rawOverheadCost = exec.overheadCost;
+  if (cmpDec(rawOverheadCost, '0') === 0) {
     const [policy] = await tx
       .select()
       .from(overheadPolicies)
       .where(and(eq(overheadPolicies.clinicId, clinicId), eq(overheadPolicies.isActive, true)))
       .limit(1);
     if (policy) {
-      overheadCost =
+      rawOverheadCost = normalizeCurrencyDb(
         policy.allocationBasis === 'per_hour'
           ? mulDec(policy.rateAmount, divDec(exec.durationMinutes, 60, 6), 4)
-          : policy.rateAmount;
+          : policy.rateAmount,
+        'USD',
+      );
       await tx
         .update(procedureExecutions)
-        .set({ overheadCost })
+        .set({ overheadCost: rawOverheadCost })
         .where(eq(procedureExecutions.id, executionId));
     }
   }
+  const overheadCost = normalizeCurrencyDb(rawOverheadCost, 'USD');
 
   if (!exec.fxSnapshotId && exec.currencyCode !== 'USD') {
     incompleteReasons.push('INCOMPLETE_FX: Missing FX rate snapshot');
@@ -406,13 +632,15 @@ export async function computeExecutionCostSnapshot(
     incompleteReasons.push('INCOMPLETE_COST: Missing lot unit cost');
   }
 
-  const depreciationCost = exec.assetDepreciationCost;
+  // Unified Rounding Policy: round each component & revenue half-up to USD display precision (2 decimals)
+  // BEFORE summing totalActualCost and subtracting profit so Displayed Price - Displayed Cost === Displayed Profit.
+  const depreciationCost = normalizeCurrencyDb(exec.assetDepreciationCost, 'USD');
   const totalActualCost = sumDec(
     [materialsCost, laborCost, externalLabCost, overheadCost, depreciationCost],
     4,
   );
 
-  const netRevenue = exec.reportingPrice;
+  const netRevenue = normalizeCurrencyDb(exec.reportingPrice, 'USD');
   const isIncomplete = incompleteReasons.length > 0;
   const profit = subDec(netRevenue, totalActualCost, 4);
   const marginPercent = isIncomplete ? null : calculateMarginPercent(profit, netRevenue);

@@ -19,7 +19,7 @@ export function DentalBrandMark({
     size === 'sm' ? 'text-sm font-bold' : size === 'lg' ? 'text-xl font-bold' : 'text-base font-bold';
 
   return (
-    <div className="inline-flex items-center gap-3 shrink-0">
+    <div className="inline-flex items-center gap-2.5 min-w-0 max-w-full">
       <div
         className={`${boxSize} rounded-xl bg-gradient-to-br from-[#1686D9] to-[#35B6D2] p-2 shadow-sm shadow-[#1686D9]/20 flex items-center justify-center shrink-0`}
       >
@@ -47,14 +47,14 @@ export function DentalBrandMark({
 
       {showWordmark && (
         <div className="min-w-0">
-          <div className={`${titleClass} tracking-tight text-[#142D4E] whitespace-nowrap leading-tight`}>
+          <div className={`${titleClass} tracking-tight text-[#142D4E] truncate leading-tight`}>
             Dental Clinic OS
           </div>
           {subtitle ? (
             <div className="text-[11px] text-[#6D8295] truncate mt-0.5">{subtitle}</div>
           ) : (
             <div className="text-[11px] text-[#6D8295] truncate mt-0.5">
-              {lang === 'ar' ? 'منصة تشغيل عيادات الأسنان' : 'Dental Operations Platform'}
+              {lang === 'ar' ? 'إدارة عيادة الأسنان' : 'Dental Clinic Management'}
             </div>
           )}
         </div>

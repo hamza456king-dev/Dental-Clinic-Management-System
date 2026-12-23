@@ -38,6 +38,7 @@ import {
 import { runMigrations } from './migrate.ts';
 import { appendAuditLog } from '../lib/audit.ts';
 import { initializeFirstClinic } from './bootstrap.ts';
+import { addDec } from '../lib/decimal.ts';
 
 function daysAgo(days: number): string {
   const d = new Date();
@@ -56,15 +57,31 @@ export async function seedFiveSamplePatients(
   branchId: string,
   chairId: string,
   dentistId: string,
-): Promise<{ seeded: boolean; patientCount: number }> {
-  const existingPatients = await db
-    .select({ id: patients.id })
-    .from(patients)
-    .where(eq(patients.clinicId, clinicId))
-    .limit(1);
-
-  if (existingPatients.length > 0) {
-    return { seeded: false, patientCount: 0 };
+  options?: { allowWithRealPatients?: boolean },
+): Promise<{ seeded: boolean; patientCount: number; message?: string }> {
+  const { and } = await import('drizzle-orm');
+  if (options?.allowWithRealPatients) {
+    const existingSamples = await db
+      .select({ id: patients.id })
+      .from(patients)
+      .where(and(eq(patients.clinicId, clinicId), eq(patients.isSample, true)))
+      .limit(1);
+    if (existingSamples.length > 0) {
+      return {
+        seeded: false,
+        patientCount: 0,
+        message: 'المرضى النموذجيون محمّلون مسبقاً في العيادة.',
+      };
+    }
+  } else {
+    const existingPatients = await db
+      .select({ id: patients.id })
+      .from(patients)
+      .where(eq(patients.clinicId, clinicId))
+      .limit(1);
+    if (existingPatients.length > 0) {
+      return { seeded: false, patientCount: 0 };
+    }
   }
 
   await withTx(async (tx) => {
@@ -333,6 +350,7 @@ export async function seedFiveSamplePatients(
           emergencyContactPhone: sp.emergencyPhone,
           primaryDentistId: dentistId,
           referralSource: 'توصية مريض',
+          isSample: true,
           createdAt: daysAgo(210),
         })
         .returning();
@@ -594,21 +612,24 @@ export async function seedFiveSamplePatients(
             lineTotal: el.price,
           });
         }
-        await tx.insert(payments).values({
-          clinicId,
-          branchId,
-          patientId: pat.id,
-          invoiceId: inv.id,
-          cashAccountId: usdCash.id,
-          amount: paidStr,
-          currencyCode: 'USD',
-          fxSnapshotId: fxSnap.id,
-          reportingAmount: paidStr,
-          paymentMethod: 'cash',
-          referenceNote: 'دفعة أولية مسجلة محلياً',
-          receivedBy: dentistId,
-          receivedAt: daysAgo(15),
-        });
+        const [payRow] = await tx
+          .insert(payments)
+          .values({
+            clinicId,
+            branchId,
+            patientId: pat.id,
+            invoiceId: inv.id,
+            cashAccountId: usdCash.id,
+            amount: paidStr,
+            currencyCode: 'USD',
+            fxSnapshotId: fxSnap.id,
+            reportingAmount: paidStr,
+            paymentMethod: 'cash',
+            referenceNote: 'دفعة أولية مسجلة محلياً',
+            receivedBy: dentistId,
+            receivedAt: daysAgo(15),
+          })
+          .returning();
         await tx.insert(cashLedgerEntries).values({
           clinicId,
           cashAccountId: usdCash.id,
@@ -618,10 +639,20 @@ export async function seedFiveSamplePatients(
           fxSnapshotId: fxSnap.id,
           reportingAmount: paidStr,
           referenceType: 'payment',
-          referenceId: inv.id,
+          referenceId: payRow.id,
           description: `دفعة فاتورة ${invNum}`,
           createdAt: daysAgo(15),
         });
+        const [freshBox] = await tx
+          .select({ currentBalance: cashAccounts.currentBalance })
+          .from(cashAccounts)
+          .where(eq(cashAccounts.id, usdCash.id))
+          .limit(1);
+        const nextCashBal = addDec(freshBox?.currentBalance ?? '0.0000', paidStr, 4);
+        await tx
+          .update(cashAccounts)
+          .set({ currentBalance: nextCashBal })
+          .where(eq(cashAccounts.id, usdCash.id));
       }
     }
 
@@ -646,10 +677,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     runMigrations();
     const [clinic] = await db.select().from(clinics).limit(1);
     if (!clinic) {
+      const seedAdminPwd = process.env['SEED_ADMIN_PASSWORD'];
+      if (!seedAdminPwd || seedAdminPwd.trim().length === 0) {
+        throw new Error('SEED_ADMIN_PASSWORD environment variable must be set explicitly with a strong password.');
+      }
       const init = await initializeFirstClinic({
         username: 'admin',
         email: 'admin@clinic.local',
-        password: process.env['SEED_ADMIN_PASSWORD'] || 'Dental@2026',
+        password: seedAdminPwd,
         clinicName: 'Al-Noor Dental Clinic',
         clinicNameAr: 'عيادة النور لطب الأسنان',
         baseCurrency: 'USD',

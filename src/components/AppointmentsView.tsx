@@ -1,8 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { BellRing, CalendarPlus, RefreshCw, Stethoscope, AlertCircle } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type { Appointment, Branch, Chair, Lang, NotificationJob, Patient, StaffUser } from '../types/clinic.ts';
 import { t } from '../i18n/translations.ts';
+import { localizeApiError } from '../i18n/statusLabels.ts';
+import { comparePatientFileNumber, getLocalTodayDateStr } from '../lib/validation.ts';
 import { StatusText } from './DashboardView.tsx';
 
 interface AppointmentsViewProps {
@@ -33,34 +35,45 @@ export function AppointmentsView({
   const [patientId, setPatientId] = useState('');
   const [dentistId, setDentistId] = useState('');
   const [chairId, setChairId] = useState('');
-  const [dateStr, setDateStr] = useState(new Date().toISOString().slice(0, 10));
+  const [dateStr, setDateStr] = useState(getLocalTodayDateStr());
   const [timeStr, setTimeStr] = useState('09:00');
   const [durationMin, setDurationMin] = useState(30);
   const [reason, setReason] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pastWarning, setPastWarning] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const inFlightRef = useRef(false);
 
-  const effectivePatientId = patientId || patients[0]?.id || '';
+  const sortedPatients = [...patients].sort((a, b) => comparePatientFileNumber(a.fileNumber, b.fileNumber));
+  const effectivePatientId = patientId || sortedPatients[0]?.id || '';
   const effectiveDentistId = dentistId || dentists[0]?.id || '';
   const effectiveChairId = chairId || chairs[0]?.id || '';
 
   const filtered = appointments.filter((a) => (filterStatus === 'all' ? true : a.status === filterStatus));
 
-  const handleBook = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitBooking = async (allowPast = false) => {
+    if (inFlightRef.current) return;
     setErrorMsg(null);
+    setPastWarning(null);
     if (!effectivePatientId || !effectiveDentistId || !effectiveChairId || !reason.trim()) {
-      setErrorMsg(lang === 'ar' ? 'يرجى تعبئة كافة الحقول المطلوبة' : 'Please fill all required fields');
+      setErrorMsg(lang === 'ar' ? 'يرجى تعبئة كافة الحقول المطلوبة.' : 'Please fill all required fields.');
+      return;
+    }
+    if (Number(durationMin) < 15) {
+      setErrorMsg(lang === 'ar' ? 'الحد الأدنى لمدة الموعد هو 15 دقيقة.' : 'Minimum appointment duration is 15 minutes.');
       return;
     }
     const start = new Date(`${dateStr}T${timeStr}:00`);
-    const end = new Date(start.getTime() + durationMin * 60000);
+    const end = new Date(start.getTime() + Number(durationMin) * 60000);
     const pad2 = (n: number) => String(n).padStart(2, '0');
     const localEndHHMM = `${pad2(end.getHours())}:${pad2(end.getMinutes())}`;
+    inFlightRef.current = true;
     setBusy(true);
     try {
+      const idempKey = `appt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const res = await authFetch('/api/v1/appointments', {
         method: 'POST',
+        headers: { 'Idempotency-Key': idempKey },
         body: JSON.stringify({
           branchId: branches[0]?.id,
           patientId: effectivePatientId,
@@ -72,20 +85,35 @@ export function AppointmentsView({
           localStartHHMM: timeStr,
           localEndHHMM,
           reason: reason.trim(),
+          allowPast,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Failed to book appointment');
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 && data.code === 'PAST_APPOINTMENT') {
+        setPastWarning(
+          localizeApiError(
+            data.error || (lang === 'ar' ? 'هذا الموعد في الماضي. هل تريد تأكيد الحجز؟' : 'This appointment is in the past. Confirm booking?'),
+            lang,
+          ),
+        );
+      } else if (!res.ok) {
+        setErrorMsg(localizeApiError(data.error, lang));
       } else {
         setReason('');
+        setPastWarning(null);
         await onRefresh();
       }
     } catch {
-      setErrorMsg('Network error booking appointment');
+      setErrorMsg(lang === 'ar' ? 'تعذر الاتصال بالخادم المحلي.' : 'Network error booking appointment.');
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
+  };
+
+  const handleBook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitBooking(false);
   };
 
   const handleStatusChange = async (apptId: string, status: string) => {
@@ -161,10 +189,10 @@ export function AppointmentsView({
               disabled={patients.length === 0}
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-50"
             >
-              {patients.length === 0 ? (
+              {sortedPatients.length === 0 ? (
                 <option value="">{lang === 'ar' ? 'أضف مريضاً أولاً من تبويب المرضى' : 'Add a patient first'}</option>
               ) : (
-                patients.map((p) => (
+                sortedPatients.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.fileNumber} — {lang === 'ar' ? p.fullNameAr : p.fullName}
                   </option>
@@ -173,13 +201,13 @@ export function AppointmentsView({
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
+          <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-3">
+            <div className="min-w-0">
               <label className="block text-xs font-medium text-slate-700 mb-1">{t(lang, 'dentist')}</label>
               <select
                 value={effectiveDentistId}
                 onChange={(e) => setDentistId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
+                className="w-full min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
               >
                 {dentists.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -188,12 +216,12 @@ export function AppointmentsView({
                 ))}
               </select>
             </div>
-            <div>
+            <div className="min-w-0">
               <label className="block text-xs font-medium text-slate-700 mb-1">{t(lang, 'chair')}</label>
               <select
                 value={effectiveChairId}
                 onChange={(e) => setChairId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
+                className="w-full min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
               >
                 {chairs.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -204,25 +232,30 @@ export function AppointmentsView({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">{t(lang, 'dateTime')}</label>
-              <div className="flex gap-2">
-                <input
-                  type="date"
-                  value={dateStr}
-                  onChange={(e) => setDateStr(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-mono"
-                />
-                <input
-                  type="time"
-                  value={timeStr}
-                  onChange={(e) => setTimeStr(e.target.value)}
-                  className="w-28 rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-mono"
-                />
-              </div>
+          <div className="grid grid-cols-1 min-[430px]:grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="min-w-0 min-[430px]:col-span-2 sm:col-span-1">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {lang === 'ar' ? 'التاريخ' : 'Date'}
+              </label>
+              <input
+                type="date"
+                value={dateStr}
+                onChange={(e) => setDateStr(e.target.value)}
+                className="w-full min-w-0 rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-mono"
+              />
             </div>
-            <div>
+            <div className="min-w-0">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {lang === 'ar' ? 'الوقت' : 'Time'}
+              </label>
+              <input
+                type="time"
+                value={timeStr}
+                onChange={(e) => setTimeStr(e.target.value)}
+                className="w-full min-w-0 rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-mono"
+              />
+            </div>
+            <div className="min-w-0">
               <label className="block text-xs font-medium text-slate-700 mb-1">{t(lang, 'duration')}</label>
               <input
                 type="number"
@@ -231,7 +264,7 @@ export function AppointmentsView({
                 step={15}
                 value={durationMin}
                 onChange={(e) => setDurationMin(Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono tabular-nums"
+                className="w-full min-w-0 rounded-lg border border-slate-200 px-3 py-2 text-sm font-mono tabular-nums"
               />
             </div>
           </div>
@@ -254,6 +287,32 @@ export function AppointmentsView({
             </div>
           )}
 
+          {pastWarning && (
+            <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+                <span>{pastWarning}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void submitBooking(true)}
+                  className="rounded-md bg-amber-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+                >
+                  {lang === 'ar' ? 'تأكيد الحجز بتاريخ سابق' : 'Confirm Past Booking'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPastWarning(null)}
+                  className="rounded-md border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+                >
+                  {lang === 'ar' ? 'إلغاء' : 'Cancel'}
+                </button>
+              </div>
+            </div>
+          )}
+
           <button
             type="submit"
             disabled={busy || patients.length === 0 || dentists.length === 0 || chairs.length === 0}
@@ -265,18 +324,18 @@ export function AppointmentsView({
       </section>
 
       {/* Appointments schedule list */}
-      <section className="lg:col-span-2 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-[#DCEAF3]">
+      <section className="lg:col-span-2 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-4 border-b border-[#DCEAF3]">
           <h2 className="text-base font-semibold text-[#142D4E]">
             {lang === 'ar' ? 'جدول المواعيد وكشف التعارضات' : 'Clinic Schedule & Conflict Control'}
           </h2>
-          <div className="flex items-center gap-1 p-1 bg-[#F1F8FC] rounded-lg border border-[#DCEAF3]">
+          <div className="w-full sm:w-auto max-w-full overflow-x-auto flex items-center gap-1 p-1 bg-[#F1F8FC] rounded-lg border border-[#DCEAF3]">
             {['all', 'scheduled', 'arrived', 'in_chair', 'completed'].map((st) => (
               <button
                 key={st}
                 type="button"
                 onClick={() => setFilterStatus(st)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap transition-colors ${
+                className={`min-h-[40px] sm:min-h-[32px] px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
                   filterStatus === st ? 'bg-white text-[#142D4E] shadow-sm' : 'text-[#52677D] hover:text-[#142D4E]'
                 }`}
               >
@@ -291,101 +350,182 @@ export function AppointmentsView({
             {lang === 'ar' ? 'لا توجد مواعيد مسجلة حالياً.' : 'No appointments scheduled yet.'}
           </div>
         ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-100">
-              <tr>
-                <th className="py-3 px-4 text-start font-medium">{t(lang, 'patient')}</th>
-                <th className="py-3 px-4 text-start font-medium">{t(lang, 'dentist')} / {t(lang, 'chair')}</th>
-                <th className="py-3 px-4 text-start font-medium">{t(lang, 'dateTime')}</th>
-                <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
-                <th className="py-3 px-4 text-start font-medium">{t(lang, 'reminderStatus')}</th>
-                <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الإجراء' : 'Action'}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {filtered.map((appt) => {
-                const start = new Date(appt.startTime);
-                const end = new Date(appt.endTime);
-                const apptJobs = notificationJobs.filter((j) => j.appointmentId === appt.id);
-                const latestJob = apptJobs[0];
-                return (
-                  <tr key={appt.id} className="hover:bg-slate-50/70">
-                    <td className="py-3 px-4">
-                      <div className="font-medium text-slate-900">{getPatientName(appt.patientId)}</div>
-                      <div className="text-xs text-slate-500">{appt.reason}</div>
-                    </td>
-                    <td className="py-3 px-4 text-slate-700">
-                      <div>{getDentistName(appt.dentistId)}</div>
-                      <div className="text-xs font-mono text-slate-500">{getChairCode(appt.chairId)}</div>
-                    </td>
-                    <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700">
-                      <div>{start.toISOString().slice(0, 10)}</div>
-                      <div className="text-slate-500">
-                        {start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} –{' '}
-                        {end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+        <>
+          {/* Mobile Stacked Cards (<768px) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {filtered.map((appt) => {
+              const start = new Date(appt.startTime);
+              const end = new Date(appt.endTime);
+              const apptJobs = notificationJobs.filter((j) => j.appointmentId === appt.id);
+              const latestJob = apptJobs[0];
+              return (
+                <div key={appt.id} className="p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm text-slate-900">{getPatientName(appt.patientId)}</div>
+                      <div className="text-xs text-slate-500 mt-0.5">{appt.reason}</div>
+                    </div>
+                    <StatusText status={appt.status} lang={lang} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-xs text-slate-600 bg-slate-50 rounded-lg p-2.5">
+                    <div>
+                      <span className="text-slate-400 block">{t(lang, 'dentist')}</span>
+                      <span className="font-medium text-slate-800">{getDentistName(appt.dentistId)}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">{t(lang, 'chair')}</span>
+                      <span className="font-mono font-medium text-slate-800">{getChairCode(appt.chairId)}</span>
+                    </div>
+                    <div className="col-span-2 font-mono tabular-nums text-slate-700">
+                      {start.toISOString().slice(0, 10)} · {start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} – {end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </div>
+                  </div>
+                  {latestJob && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className={`inline-flex items-center gap-1.5 font-medium ${reminderColor[latestJob.status]}`}>
+                        <BellRing className="h-3.5 w-3.5 shrink-0" />
+                        <span>{t(lang, reminderLabelKey[latestJob.status])}</span>
+                        <span className="font-mono text-slate-400">· {latestJob.windowLabel}</span>
                       </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <select
-                        value={appt.status}
-                        onChange={(e) => handleStatusChange(appt.id, e.target.value)}
-                        className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800"
-                      >
-                        <option value="scheduled">{t(lang, 'statusScheduled')}</option>
-                        <option value="confirmed">{t(lang, 'statusConfirmed')}</option>
-                        <option value="arrived">{t(lang, 'statusArrived')}</option>
-                        <option value="in_chair">{t(lang, 'statusInChair')}</option>
-                        <option value="completed">{t(lang, 'statusCompleted')}</option>
-                        <option value="cancelled">{t(lang, 'statusCancelled')}</option>
-                        <option value="no_show">{t(lang, 'statusNoShow')}</option>
-                      </select>
-                      <div className="mt-1">
-                        <StatusText status={appt.status} lang={lang} />
-                      </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      {latestJob ? (
-                        <div className="space-y-1">
-                          <div className={`inline-flex items-center gap-1.5 text-xs font-medium ${reminderColor[latestJob.status]}`}>
-                            <BellRing className="h-3.5 w-3.5 shrink-0" />
-                            <span>{t(lang, reminderLabelKey[latestJob.status])}</span>
-                            <span className="font-mono text-slate-400">· {latestJob.windowLabel}</span>
-                          </div>
-                          {(latestJob.status === 'FAILED' || latestJob.status === 'QUEUED') &&
-                            latestJob.attemptCount < latestJob.maxAttempts && (
-                              <div>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRetryReminder(latestJob.id)}
-                                  className="inline-flex items-center gap-1 text-xs font-medium text-[#1686D9] hover:underline whitespace-nowrap"
-                                >
-                                  <RefreshCw className="h-3 w-3" />
-                                  <span>{t(lang, 'retryReminder')}</span>
-                                </button>
-                              </div>
-                            )}
+                      {(latestJob.status === 'FAILED' || latestJob.status === 'QUEUED') &&
+                        latestJob.attemptCount < latestJob.maxAttempts && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryReminder(latestJob.id)}
+                            className="inline-flex items-center gap-1 min-h-[36px] text-xs font-medium text-[#1686D9] hover:underline"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>{t(lang, 'retryReminder')}</span>
+                          </button>
+                        )}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <select
+                      value={appt.status}
+                      onChange={(e) => handleStatusChange(appt.id, e.target.value)}
+                      className="flex-1 min-w-[130px] min-h-[44px] rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-800"
+                    >
+                      <option value="scheduled">{t(lang, 'statusScheduled')}</option>
+                      <option value="confirmed">{t(lang, 'statusConfirmed')}</option>
+                      <option value="arrived">{t(lang, 'statusArrived')}</option>
+                      <option value="in_chair">{t(lang, 'statusInChair')}</option>
+                      <option value="completed">{t(lang, 'statusCompleted')}</option>
+                      <option value="cancelled">{t(lang, 'statusCancelled')}</option>
+                      <option value="no_show">{t(lang, 'statusNoShow')}</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handleConvertEncounter(appt)}
+                      className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#BFE3F8] bg-[#EBF6FD] px-3 py-2 text-xs font-medium text-[#0F6EB8] hover:bg-[#DCEFF9] whitespace-nowrap"
+                    >
+                      <Stethoscope className="h-3.5 w-3.5" />
+                      <span>{appt.encounterId ? t(lang, 'openEncounter') : t(lang, 'convertEncounter')}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop/Tablet Table (>=768px) */}
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full min-w-[680px] text-sm">
+              <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-100">
+                <tr>
+                  <th className="py-3 px-4 text-start font-medium">{t(lang, 'patient')}</th>
+                  <th className="py-3 px-4 text-start font-medium">{t(lang, 'dentist')} / {t(lang, 'chair')}</th>
+                  <th className="py-3 px-4 text-start font-medium">{t(lang, 'dateTime')}</th>
+                  <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
+                  <th className="py-3 px-4 text-start font-medium">{t(lang, 'reminderStatus')}</th>
+                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الإجراء' : 'Action'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map((appt) => {
+                  const start = new Date(appt.startTime);
+                  const end = new Date(appt.endTime);
+                  const apptJobs = notificationJobs.filter((j) => j.appointmentId === appt.id);
+                  const latestJob = apptJobs[0];
+                  return (
+                    <tr key={appt.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-slate-900">{getPatientName(appt.patientId)}</div>
+                        <div className="text-xs text-slate-500">{appt.reason}</div>
+                      </td>
+                      <td className="py-3 px-4 text-slate-700">
+                        <div>{getDentistName(appt.dentistId)}</div>
+                        <div className="text-xs font-mono text-slate-500">{getChairCode(appt.chairId)}</div>
+                      </td>
+                      <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 whitespace-nowrap">
+                        <div>{start.toISOString().slice(0, 10)}</div>
+                        <div className="text-slate-500">
+                          {start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} –{' '}
+                          {end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                         </div>
-                      ) : (
-                        <span className="text-xs text-slate-400">—</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-end">
-                      <button
-                        type="button"
-                        onClick={() => handleConvertEncounter(appt)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#BFE3F8] bg-[#EBF6FD] px-3 py-1.5 text-xs font-medium text-[#0F6EB8] hover:bg-[#DCEFF9] whitespace-nowrap shrink-0"
-                      >
-                        <Stethoscope className="h-3.5 w-3.5" />
-                        <span>{appt.encounterId ? t(lang, 'openEncounter') : t(lang, 'convertEncounter')}</span>
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <select
+                          value={appt.status}
+                          onChange={(e) => handleStatusChange(appt.id, e.target.value)}
+                          className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800"
+                        >
+                          <option value="scheduled">{t(lang, 'statusScheduled')}</option>
+                          <option value="confirmed">{t(lang, 'statusConfirmed')}</option>
+                          <option value="arrived">{t(lang, 'statusArrived')}</option>
+                          <option value="in_chair">{t(lang, 'statusInChair')}</option>
+                          <option value="completed">{t(lang, 'statusCompleted')}</option>
+                          <option value="cancelled">{t(lang, 'statusCancelled')}</option>
+                          <option value="no_show">{t(lang, 'statusNoShow')}</option>
+                        </select>
+                        <div className="mt-1">
+                          <StatusText status={appt.status} lang={lang} />
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        {latestJob ? (
+                          <div className="space-y-1">
+                            <div className={`inline-flex items-center gap-1.5 text-xs font-medium ${reminderColor[latestJob.status]}`}>
+                              <BellRing className="h-3.5 w-3.5 shrink-0" />
+                              <span>{t(lang, reminderLabelKey[latestJob.status])}</span>
+                              <span className="font-mono text-slate-400">· {latestJob.windowLabel}</span>
+                            </div>
+                            {(latestJob.status === 'FAILED' || latestJob.status === 'QUEUED') &&
+                              latestJob.attemptCount < latestJob.maxAttempts && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRetryReminder(latestJob.id)}
+                                    className="inline-flex items-center gap-1 text-xs font-medium text-[#1686D9] hover:underline whitespace-nowrap"
+                                  >
+                                    <RefreshCw className="h-3 w-3" />
+                                    <span>{t(lang, 'retryReminder')}</span>
+                                  </button>
+                                </div>
+                              )}
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-end">
+                        <button
+                          type="button"
+                          disabled={['cancelled','no_show','completed'].includes(appt.status)}
+                          onClick={() => handleConvertEncounter(appt)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#BFE3F8] bg-[#EBF6FD] px-3 py-1.5 text-xs font-medium text-[#0F6EB8] hover:bg-[#DCEFF9] whitespace-nowrap shrink-0"
+                        >
+                          <Stethoscope className="h-3.5 w-3.5" />
+                          <span>{appt.encounterId ? t(lang, 'openEncounter') : t(lang, 'convertEncounter')}</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
         )}
       </section>
     </div>

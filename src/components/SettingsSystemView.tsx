@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Database,
   Download,
@@ -10,8 +10,6 @@ import {
   Moon,
   Sun,
   Type,
-  KeyRound,
-  Sparkles,
   CheckCircle2,
   AlertTriangle,
   HardDrive,
@@ -25,6 +23,7 @@ import type {
   SystemInfo,
 } from '../types/clinic.ts';
 import { apiFetch, apiJson } from '../lib/api.ts';
+import { formatLocalDateTime, formatRoleLabel, formatStatusLabel } from '../i18n/statusLabels.ts';
 
 interface SettingsSystemViewProps {
   lang: Lang;
@@ -65,7 +64,6 @@ export function SettingsSystemView({
 
   // Clinic settings
   const [lockMinutes, setLockMinutes] = useState<number>(clinic.inactivityLockMinutes ?? 15);
-  const [licenseKey, setLicenseKey] = useState<string>(clinic.licenseKey ?? '');
 
   // Add staff form
   const [newNameAr, setNewNameAr] = useState('');
@@ -76,10 +74,21 @@ export function SettingsSystemView({
 
   // Restore confirmation
   const [restoreTarget, setRestoreTarget] = useState<string | null>(null);
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [showResetBox, setShowResetBox] = useState(false);
 
   // CSV Import state
   const [csvText, setCsvText] = useState('');
   const [csvStatus, setCsvStatus] = useState<string | null>(null);
+  const [csvIsError, setCsvIsError] = useState(false);
+  const [csvReport, setCsvReport] = useState<{
+    imported: number;
+    rejected: number;
+    totalRows: number;
+    rejectedRows: Array<{ rowNumber: number; reasons: string[]; reasonText: string }>;
+  } | null>(null);
+  const csvImportInFlightRef = useRef(false);
+  const csvIdemKeyRef = useRef<{ payload: string; key: string } | null>(null);
 
   const isManager =
     user.role === 'clinic_admin' ||
@@ -88,30 +97,58 @@ export function SettingsSystemView({
     user.role === 'clinic_manager';
 
   async function loadSystemData() {
-    try {
-      const sys = await apiFetch<SystemInfo>('/system/info');
-      setInfo(sys);
-    } catch {
-      // non-fatal
-    }
-    if (isManager) {
-      try {
-        const b = await apiFetch<{ backups: BackupRecord[] }>('/system/backups');
-        setBackups(b.backups || []);
-      } catch {
-        // non-fatal
+    const [sysRes, backupsRes] = await Promise.all([
+      apiFetch<SystemInfo>('/system/info').catch(() => null),
+      isManager
+        ? apiFetch<{ backups: BackupRecord[] }>('/system/backups').catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    if (backupsRes) {
+      const nextBackups = backupsRes.backups || [];
+      setBackups(nextBackups);
+      if (sysRes) {
+        setInfo({
+          ...sysRes,
+          backupCount: nextBackups.length,
+          lastBackupAt: nextBackups[0]?.createdAt ?? sysRes.lastBackupAt,
+        });
+      } else {
+        setInfo((prev) =>
+          prev
+            ? { ...prev, backupCount: nextBackups.length, lastBackupAt: nextBackups[0]?.createdAt ?? prev.lastBackupAt }
+            : prev,
+        );
       }
+    } else if (sysRes) {
+      setInfo(sysRes);
     }
   }
 
   useEffect(() => {
-    loadSystemData();
+    void loadSystemData();
   }, [isManager]);
 
   async function handleBackupNow() {
     setBusy('backup');
     try {
-      await apiJson('/system/backups', 'POST', {});
+      const res = await apiJson<{
+        backups?: BackupRecord[];
+        backupCount?: number;
+        lastBackupAt?: string | null;
+      }>('/system/backups', 'POST', {});
+      if (Array.isArray(res.backups)) {
+        const nextBackups = res.backups;
+        setBackups(nextBackups);
+        setInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                backupCount: res.backupCount ?? nextBackups.length,
+                lastBackupAt: res.lastBackupAt ?? nextBackups[0]?.createdAt ?? prev.lastBackupAt,
+              }
+            : prev,
+        );
+      }
       onToast(isAr ? 'تم إنشاء نسخة احتياطية موثّقة ببصمة SHA-256.' : 'Verified SHA-256 backup created.');
       await loadSystemData();
     } catch (err) {
@@ -124,13 +161,77 @@ export function SettingsSystemView({
   async function handleRestore(filename: string) {
     setBusy('restore');
     try {
-      await apiJson(`/system/backups/${encodeURIComponent(filename)}/restore`, 'POST', {});
+      const res = await apiJson<{
+        backups?: BackupRecord[];
+        backupCount?: number;
+        lastBackupAt?: string | null;
+      }>(`/system/backups/${encodeURIComponent(filename)}/restore`, 'POST', {});
+      if (Array.isArray(res.backups)) {
+        const nextBackups = res.backups;
+        setBackups(nextBackups);
+        setInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                backupCount: res.backupCount ?? nextBackups.length,
+                lastBackupAt: res.lastBackupAt ?? nextBackups[0]?.createdAt ?? prev.lastBackupAt,
+              }
+            : prev,
+        );
+      }
       setRestoreTarget(null);
       onToast(isAr ? 'تمت استعادة قاعدة البيانات بنجاح.' : 'Database restored successfully.');
       await loadSystemData();
       await onRefreshBootstrap();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Restore failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handlePurgeSampleData() {
+    setBusy('purge');
+    try {
+      const res = await apiJson<{ purgedPatients: number }>('/system/sample-data/purge', 'POST', {
+        confirm: 'DELETE_SAMPLE_DATA',
+      });
+      onToast(
+        isAr
+          ? `تم حذف ${res.purgedPatients} مريض نموذجي بأمان.`
+          : `Safely purged ${res.purgedPatients} sample patient(s).`,
+      );
+      await loadSystemData();
+      await onRefreshBootstrap();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Purge failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleResetClinic() {
+    if (resetConfirmText.trim() !== 'RESET_LOCAL_CLINIC') {
+      onToast(
+        isAr ? 'اكتب RESET_LOCAL_CLINIC للتأكيد النهائي.' : 'Type RESET_LOCAL_CLINIC to confirm.',
+        'error',
+      );
+      return;
+    }
+    setBusy('reset_clinic');
+    try {
+      await apiJson('/system/reset-clinic', 'POST', { confirm: 'RESET_LOCAL_CLINIC' });
+      setResetConfirmText('');
+      setShowResetBox(false);
+      onToast(
+        isAr
+          ? 'تم أخذ نسخة أمان وإعادة تعيين بيانات العيادة المحلية بنجاح.'
+          : 'Safety backup created and local clinic data reset.',
+      );
+      await loadSystemData();
+      await onRefreshBootstrap();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Reset failed', 'error');
     } finally {
       setBusy(null);
     }
@@ -165,7 +266,6 @@ export function SettingsSystemView({
     try {
       await apiJson('/clinic/settings', 'PATCH', {
         inactivityLockMinutes: Number(lockMinutes) || 15,
-        licenseKey: licenseKey.trim() || null,
       });
       onToast(isAr ? 'تم حفظ إعدادات العيادة والأمان.' : 'Clinic security settings saved.');
       await onRefreshBootstrap();
@@ -203,37 +303,58 @@ export function SettingsSystemView({
     }
   }
 
-  async function handleSeedSample() {
-    setBusy('seed');
-    try {
-      const res = await apiJson<{ createdCount?: number; message?: string }>('/system/seed-sample', 'POST', {});
-      onToast(
-        isAr
-          ? `تمت مزامنة المرضى التجريبيين (${res.createdCount ?? 0} مضاف جديد).`
-          : `Sample patients synced (${res.createdCount ?? 0} newly added).`,
-      );
-      await loadSystemData();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Seed failed', 'error');
-    } finally {
-      setBusy(null);
-    }
-  }
-
   async function handleImportCsv() {
-    if (!csvText.trim()) return;
+    if (csvImportInFlightRef.current || !csvText.trim()) return;
+    csvImportInFlightRef.current = true;
     setBusy('csv');
     setCsvStatus(null);
+    setCsvReport(null);
+    setCsvIsError(false);
     try {
-      const res = await apiJson<{ imported: number }>('/patients/import-csv', 'POST', { csvText });
+      const normalizedPayload = csvText.trim();
+      if (!csvIdemKeyRef.current || csvIdemKeyRef.current.payload !== normalizedPayload) {
+        csvIdemKeyRef.current = {
+          payload: normalizedPayload,
+          key: `csv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        };
+      }
+      const res = await apiFetch<{
+        imported: number;
+        rejected: number;
+        totalRows: number;
+        rejectedRows?: Array<{ rowNumber: number; reasons: string[]; reasonText: string }>;
+      }>('/patients/import-csv', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': csvIdemKeyRef.current.key },
+        body: JSON.stringify({ csvText }),
+      });
+
+      const rejectedCount = res.rejected ?? 0;
+      const totalRows = res.totalRows ?? res.imported + rejectedCount;
+      const rejectedRows = res.rejectedRows ?? [];
+      setCsvReport({
+        imported: res.imported,
+        rejected: rejectedCount,
+        totalRows,
+        rejectedRows,
+      });
+      setCsvIsError(rejectedCount > 0);
       setCsvStatus(
-        isAr ? `تم استيراد ${res.imported} مريض بنجاح.` : `Imported ${res.imported} patients.`,
+        isAr
+          ? `تم استيراد ${res.imported} مريض، ومرفوض ${rejectedCount} صف (من إجمالي ${totalRows}).`
+          : `Imported ${res.imported} patient(s), rejected ${rejectedCount} row(s) (of ${totalRows}).`,
       );
-      setCsvText('');
+      if (res.imported > 0 && rejectedCount === 0) {
+        setCsvText('');
+        csvIdemKeyRef.current = null;
+      }
       await loadSystemData();
+      await onRefreshBootstrap();
     } catch (err) {
-      setCsvStatus(err instanceof Error ? err.message : 'CSV import failed');
+      setCsvIsError(true);
+      setCsvStatus(err instanceof Error ? err.message : isAr ? 'فشل استيراد ملف CSV.' : 'CSV import failed');
     } finally {
+      csvImportInFlightRef.current = false;
       setBusy(null);
     }
   }
@@ -242,7 +363,10 @@ export function SettingsSystemView({
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => setCsvText(String(reader.result || ''));
+    reader.onload = () => {
+      setCsvText(String(reader.result || ''));
+      csvIdemKeyRef.current = null;
+    };
     reader.readAsText(file, 'utf-8');
   }
 
@@ -255,15 +379,15 @@ export function SettingsSystemView({
           </h2>
           <p className="mt-0.5 text-sm text-[var(--color-text-muted)]">
             {isAr
-              ? 'إدارة قاعدة البيانات المحلية (SQLite WAL)، سجل التدقيق المشفر، المستخدمين، والمظهر.'
-              : 'Manage local SQLite WAL storage, hash-chained audit logs, staff accounts, and appearance.'}
+              ? 'إدارة قاعدة البيانات المحلية، سجل التدقيق، صلاحيات الكادر، والمظهر.'
+              : 'Manage local database, audit trail, staff permissions, and appearance.'}
           </p>
         </div>
       </div>
 
       {/* System Summary Strip */}
       {info && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
             <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
               <HardDrive className="h-4 w-4 text-[var(--color-primary)]" />
@@ -273,14 +397,14 @@ export function SettingsSystemView({
               {formatBytes(info.dbSizeBytes)}
             </div>
             <div className="mt-1 text-[11px] text-[var(--color-text-muted)]">
-              {info.journalMode.toUpperCase()} · {info.tableCount} {isAr ? 'جدول' : 'tables'}
+              {isAr ? 'تخزين محلي آمن' : 'Local clinic storage'}
             </div>
           </div>
 
           <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
             <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
               <Database className="h-4 w-4 text-[var(--color-success)]" />
-              {isAr ? 'سلامة SQLite' : 'SQLite Integrity'}
+              {isAr ? 'سلامة قاعدة البيانات المحلية' : 'Database Integrity'}
             </div>
             <div className="mt-2 text-xl font-bold text-[var(--color-success)]">
               {info.integrityOk ? (isAr ? 'سليم' : 'Healthy') : (isAr ? 'خطأ' : 'Error')}
@@ -296,26 +420,12 @@ export function SettingsSystemView({
               {isAr ? 'النسخ الاحتياطية' : 'Backups'}
             </div>
             <div className="mt-2 font-mono text-xl font-bold text-[var(--color-text-main)] tabular-nums">
-              {info.backupCount}
+              {isManager ? backups.length : info.backupCount}
             </div>
             <div className="mt-1 text-[11px] text-[var(--color-text-muted)]">
-              {info.lastBackupAt ? info.lastBackupAt.slice(0, 10) : isAr ? 'لا يوجد بعد' : 'None yet'}
+              {(isManager ? backups[0]?.createdAt : info.lastBackupAt)?.slice(0, 10) || (isAr ? 'لا يوجد بعد' : 'None yet')}
             </div>
-          </div>
-
-          <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
-            <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
-              <KeyRound className="h-4 w-4 text-[var(--color-warning)]" />
-              {isAr ? 'حالة الترخيص المحلي' : 'Local License'}
-            </div>
-            <div className="mt-2 text-lg font-bold text-[var(--color-text-main)]">
-              {info.licenseStatus === 'licensed'
-                ? isAr ? 'مفعّل' : 'Licensed'
-                : isAr ? 'تقييم محلي' : 'Evaluation'}
-            </div>
-            <div className="mt-1 font-mono text-[11px] text-[var(--color-text-muted)]">
-              {info.licenseKeyMasked || `v${info.appVersion}`}
-            </div>
+          <p className="mt-2 text-xs text-amber-700">{isAr?'تنبيه: الاستعادة تشمل قاعدة البيانات كاملة، للمدير فقط':'Restore covers full DB admin only'}</p>
           </div>
         </div>
       )}
@@ -326,11 +436,11 @@ export function SettingsSystemView({
           {isAr ? 'المظهر وتجربة القراءة' : 'Appearance & Readability'}
         </h3>
         <div className="mt-4 flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => onChangeTheme('light')}
-              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
                 theme === 'light'
                   ? 'border-[var(--color-primary)] bg-[var(--color-primary-soft)] text-[var(--color-primary)]'
                   : 'border-[var(--color-border)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)]'
@@ -342,7 +452,7 @@ export function SettingsSystemView({
             <button
               type="button"
               onClick={() => onChangeTheme('dark')}
-              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
                 theme === 'dark'
                   ? 'border-[var(--color-primary)] bg-[var(--color-primary-soft)] text-[var(--color-primary)]'
                   : 'border-[var(--color-border)] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)]'
@@ -353,12 +463,12 @@ export function SettingsSystemView({
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
-            <Type className="h-4 w-4 text-[var(--color-text-muted)]" />
+          <div className="flex flex-wrap items-center gap-2">
+            <Type className="h-4 w-4 text-[var(--color-text-muted)] shrink-0" />
             <button
               type="button"
               onClick={() => onChangeFontScale('normal')}
-              className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              className={`min-h-[44px] sm:min-h-[36px] rounded-xl border px-3 py-2 text-xs font-semibold transition ${
                 fontScale === 'normal'
                   ? 'border-[var(--color-primary)] bg-[var(--color-primary-soft)] text-[var(--color-primary)]'
                   : 'border-[var(--color-border)] text-[var(--color-text-muted)]'
@@ -369,7 +479,7 @@ export function SettingsSystemView({
             <button
               type="button"
               onClick={() => onChangeFontScale('large')}
-              className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              className={`min-h-[44px] sm:min-h-[36px] rounded-xl border px-3 py-2 text-xs font-semibold transition ${
                 fontScale === 'large'
                   ? 'border-[var(--color-primary)] bg-[var(--color-primary-soft)] text-[var(--color-primary)]'
                   : 'border-[var(--color-border)] text-[var(--color-text-muted)]'
@@ -392,18 +502,27 @@ export function SettingsSystemView({
                     {isAr ? 'النسخ الاحتياطي والاستعادة' : 'Backup & Restore'}
                   </h3>
                   <p className="text-xs text-[var(--color-text-muted)]">
-                    {isAr ? 'نسخ فوري آمن أثناء العمل مع بصمة SHA-256 وحفظ آخر 30 نسخة.' : 'Hot WAL-safe backup with SHA-256 verification (retains last 30).'}
+                    {isAr ? 'نسخ فوري آمن أثناء العمل مع بصمة SHA-256 وحفظ آخر 30 نسخة.' : 'Safe live backup with SHA-256 verification (retains last 30).'}
                   </p>
                 </div>
                 <button
                   type="button"
                   disabled={busy === 'backup'}
                   onClick={handleBackupNow}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[var(--color-primary-hover)] disabled:opacity-60"
+                  className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[var(--color-primary-hover)] disabled:opacity-60"
                 >
                   <Download className="h-3.5 w-3.5" />
                   {busy === 'backup' ? (isAr ? 'جارٍ النسخ...' : 'Backing up...') : isAr ? 'نسخ احتياطي الآن' : 'Backup Now'}
                 </button>
+              </div>
+
+              <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  {isAr
+                    ? 'تنبيه مهم: تُحفظ بيانات العيادة محلياً على هذا الجهاز/الخادم فقط. مسح بيانات التخزين المحلي دون نسخة احتياطية خارجية سيؤدي لفقدان البيانات.'
+                    : 'Important: Clinic data is stored locally on this machine/server. Clearing local storage without an external backup will result in permanent data loss.'}
+                </span>
               </div>
 
               <div className="mt-4 max-h-64 space-y-2 overflow-y-auto">
@@ -415,20 +534,30 @@ export function SettingsSystemView({
                   backups.map((b) => (
                     <div
                       key={b.filename}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2.5"
+                      className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2.5"
                     >
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <div className="truncate font-mono text-xs font-semibold text-[var(--color-text-main)]">
                           {b.filename}
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-[var(--color-text-muted)] tabular-nums">
-                          {formatBytes(b.sizeBytes)} · {b.sha256.slice(0, 12)}… · {b.triggerType}
+                        <div className="mt-0.5 text-[11px] text-[var(--color-text-muted)] tabular-nums flex flex-wrap items-center gap-x-2">
+                          <span>{formatLocalDateTime(b.createdAt, lang)}</span>
+                          <span>·</span>
+                          <span className="font-mono">{formatBytes(b.sizeBytes)}</span>
+                          <span>·</span>
+                          <span>{formatStatusLabel(b.triggerType, lang)}</span>
+                          <span>·</span>
+                          <span className={b.verified ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
+                            {b.verified
+                              ? isAr ? 'موثّقة SHA-256' : 'SHA-256 Verified'
+                              : isAr ? 'غير موثقة' : 'Unverified'}
+                          </span>
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setRestoreTarget(b.filename)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--color-text-main)] hover:border-amber-500 hover:text-amber-600"
+                        className="inline-flex min-h-[44px] sm:min-h-[32px] shrink-0 items-center gap-1 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--color-text-main)] hover:border-amber-500 hover:text-amber-600"
                       >
                         <RotateCcw className="h-3 w-3" />
                         {isAr ? 'استعادة' : 'Restore'}
@@ -474,10 +603,10 @@ export function SettingsSystemView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-[var(--color-text-main)]">
-                    {isAr ? 'التحقق من سلامة سجل التدقيق (Hash Chain)' : 'Audit Hash-Chain Verification'}
+                    {isAr ? 'التحقق من سلامة سجل التدقيق' : 'Audit Log Integrity Check'}
                   </h3>
                   <p className="text-xs text-[var(--color-text-muted)]">
-                    {isAr ? 'يكتشف أي تعديل أو حذف غير مصرح به في السجل.' : 'Detects unauthorized tampering or deletion in audit_logs.'}
+                    {isAr ? 'يكتشف أي تعديل أو حذف غير مصرح به في سجل التدقيق.' : 'Detects unauthorized tampering or deletion in the audit log.'}
                   </p>
                 </div>
                 <button
@@ -487,7 +616,7 @@ export function SettingsSystemView({
                   className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-primary)] bg-[var(--color-primary-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--color-primary)]"
                 >
                   <ShieldCheck className="h-4 w-4" />
-                  {busy === 'audit' ? '...' : isAr ? 'فحص السلسلة' : 'Verify Chain'}
+                  {busy === 'audit' ? '...' : isAr ? 'فحص السجل' : 'Verify Log'}
                 </button>
               </div>
 
@@ -504,8 +633,8 @@ export function SettingsSystemView({
                     <div className="font-semibold">
                       {auditCheck.valid
                         ? isAr
-                          ? `السلسلة سليمة ومترابطة (${(auditCheck as { totalChecked?: number; checkedCount?: number }).totalChecked ?? auditCheck.checkedCount ?? 0} قيد)`
-                          : `Valid chain (${(auditCheck as { totalChecked?: number; checkedCount?: number }).totalChecked ?? auditCheck.checkedCount ?? 0} entries)`
+                          ? `سجل التدقيق سليم ومترابط (${(auditCheck as { totalChecked?: number; checkedCount?: number }).totalChecked ?? auditCheck.checkedCount ?? 0} قيد)`
+                          : `Valid audit log (${(auditCheck as { totalChecked?: number; checkedCount?: number }).totalChecked ?? auditCheck.checkedCount ?? 0} entries)`
                         : isAr ? `تم رصد كسر عند التسلسل ${auditCheck.brokenAtSeq}` : `Mismatch at seq ${auditCheck.brokenAtSeq}`}
                     </div>
                     {auditCheck.latestHash && (
@@ -516,49 +645,26 @@ export function SettingsSystemView({
               )}
 
               <form onSubmit={handleSaveSecuritySettings} className="space-y-3 border-t border-[var(--color-border)] pt-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-[var(--color-text-muted)]">
-                      {isAr ? 'قفل الشاشة التلقائي (دقائق)' : 'Inactivity Lock (minutes)'}
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={180}
-                      value={lockMinutes}
-                      onChange={(e) => setLockMinutes(Number(e.target.value))}
-                      className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 font-mono text-sm outline-none focus:border-[var(--color-primary)]"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-[var(--color-text-muted)]">
-                      {isAr ? 'مفتاح الترخيص المحلي' : 'Local License Key'}
-                    </label>
-                    <input
-                      dir="ltr"
-                      value={licenseKey}
-                      onChange={(e) => setLicenseKey(e.target.value)}
-                      placeholder="DCOS-XXXX-XXXX-XXXX"
-                      className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 font-mono text-sm outline-none focus:border-[var(--color-primary)]"
-                    />
-                  </div>
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[var(--color-text-muted)]">
+                    {isAr ? 'قفل الشاشة التلقائي (دقائق)' : 'Inactivity Lock (minutes)'}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={180}
+                    value={lockMinutes}
+                    onChange={(e) => setLockMinutes(Number(e.target.value))}
+                    className="w-full max-w-xs rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 font-mono text-sm outline-none focus:border-[var(--color-primary)]"
+                  />
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="submit"
                     disabled={busy === 'settings'}
                     className="rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
                   >
                     {isAr ? 'حفظ الإعدادات' : 'Save Settings'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy === 'seed'}
-                    onClick={handleSeedSample}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3.5 py-2 text-xs font-semibold text-[var(--color-text-main)] hover:border-[var(--color-primary)]"
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--color-accent)]" />
-                    {busy === 'seed' ? '...' : isAr ? 'تحميل 5 مرضى تجريبيين' : 'Load 5 Sample Patients'}
                   </button>
                 </div>
               </form>
@@ -569,20 +675,20 @@ export function SettingsSystemView({
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
             <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5">
               <h3 className="text-sm font-bold text-[var(--color-text-main)]">
-                {isAr ? 'حسابات الكادر المحلي (RBAC)' : 'Local Staff Accounts (RBAC)'}
+                {isAr ? 'حسابات الكادر والصلاحيات' : 'Staff Accounts & Permissions'}
               </h3>
               <div className="mt-3 max-h-48 space-y-2 overflow-y-auto">
                 {staff.map((m) => (
                   <div
                     key={m.id}
-                    className="flex items-center justify-between rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs"
                   >
-                    <div>
+                    <div className="min-w-0">
                       <div className="font-semibold text-[var(--color-text-main)]">{isAr ? m.fullNameAr : m.fullName}</div>
-                      <div className="font-mono text-[11px] text-[var(--color-text-muted)]">{m.username || m.email}</div>
+                      <div className="font-mono text-[11px] text-[var(--color-text-muted)] break-all sm:break-normal">{m.username || m.email}</div>
                     </div>
-                    <span className="rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--color-primary)]">
-                      {m.role}
+                    <span className="shrink-0 rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[11px] font-semibold text-[var(--color-primary)]">
+                      {formatRoleLabel(m.role, lang)}
                     </span>
                   </div>
                 ))}
@@ -599,12 +705,12 @@ export function SettingsSystemView({
                     value={newNameAr}
                     onChange={(e) => setNewNameAr(e.target.value)}
                     placeholder={isAr ? 'الاسم الكامل' : 'Full name'}
-                    className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
+                    className="min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
                   />
                   <select
                     value={newRole}
                     onChange={(e) => setNewRole(e.target.value)}
-                    className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
+                    className="min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
                   >
                     <option value="dentist">{isAr ? 'طبيب أسنان' : 'Dentist'}</option>
                     <option value="assistant">{isAr ? 'مساعد طبيب' : 'Assistant'}</option>
@@ -618,7 +724,7 @@ export function SettingsSystemView({
                     value={newUsername}
                     onChange={(e) => setNewUsername(e.target.value)}
                     placeholder={isAr ? 'اسم المستخدم' : 'username'}
-                    className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--color-primary)]"
+                    className="min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--color-primary)]"
                   />
                   <input
                     required
@@ -627,22 +733,22 @@ export function SettingsSystemView({
                     value={newEmail}
                     onChange={(e) => setNewEmail(e.target.value)}
                     placeholder="user@clinic.local"
-                    className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
+                    className="min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
                   />
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-col min-[430px]:flex-row gap-2">
                   <input
                     required
                     type="password"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder={isAr ? 'كلمة المرور (8+ أحرف)' : 'Password (8+ chars)'}
-                    className="flex-1 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
+                    className="flex-1 min-w-0 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
                   />
                   <button
                     type="submit"
                     disabled={busy === 'staff'}
-                    className="rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+                    className="min-h-[44px] sm:min-h-[34px] rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
                   >
                     {isAr ? 'إضافة' : 'Add'}
                   </button>
@@ -652,16 +758,18 @@ export function SettingsSystemView({
 
             {/* CSV Patient Import */}
             <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5">
-              <div className="flex items-center justify-between gap-2">
-                <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
                   <h3 className="text-sm font-bold text-[var(--color-text-main)]">
                     {isAr ? 'استيراد المرضى من ملف CSV' : 'CSV Patient Import'}
                   </h3>
                   <p className="text-xs text-[var(--color-text-muted)]">
-                    {isAr ? 'الأعمدة المطلوبة: full_name_ar, phone (اختياري: gender, dob, blood_type, address)' : 'Required columns: name/full_name_ar, phone (optional: gender, dob, blood_type, address)'}
+                    {isAr
+                      ? 'الأعمدة المطلوبة: full_name_ar, phone (اختياري: full_name, gender, date_of_birth أو dob, blood_type, address)'
+                      : 'Required columns: full_name_ar, phone (optional: full_name, gender, date_of_birth or dob, blood_type, address)'}
                   </p>
                 </div>
-                <label className="cursor-pointer inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--color-text-main)] hover:border-[var(--color-primary)]">
+                <label className="cursor-pointer inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--color-text-main)] hover:border-[var(--color-primary)] shrink-0">
                   <Upload className="h-3.5 w-3.5" />
                   {isAr ? 'اختر CSV' : 'Choose CSV'}
                   <input type="file" accept=".csv,text/csv" className="hidden" onChange={handleCsvFile} />
@@ -671,23 +779,115 @@ export function SettingsSystemView({
                 rows={5}
                 dir="ltr"
                 value={csvText}
-                onChange={(e) => setCsvText(e.target.value)}
-                placeholder={'full_name_ar,phone,gender,date_of_birth,blood_type\nخالد العلي,+963944112233,male,1990-04-12,O+'}
+                onChange={(e) => {
+                  setCsvText(e.target.value);
+                  csvIdemKeyRef.current = null;
+                }}
+                placeholder={'full_name_ar,phone,gender,date_of_birth,blood_type\nمريض اختبار (TEST),+96550001001,male,1990-01-01,O+'}
                 className="mt-3 w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-3 font-mono text-xs outline-none focus:border-[var(--color-primary)]"
               />
               {csvStatus && (
-                <div className="mt-2 text-xs font-semibold text-[var(--color-primary)]">{csvStatus}</div>
+                <div
+                  role={csvIsError || (csvReport && csvReport.rejected > 0) ? "alert" : "status"}
+                  className={`mt-3 rounded-xl border p-3 text-xs ${
+                    csvIsError || (csvReport && csvReport.rejected > 0)
+                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  }`}
+                >
+                  <div className="font-semibold">{csvStatus}</div>
+                  {csvReport && csvReport.rejectedRows.length > 0 && (
+                    <ul className="mt-2 max-h-40 overflow-y-auto space-y-1 text-[11px] list-disc ps-4">
+                      {csvReport.rejectedRows.map((row) => (
+                        <li key={row.rowNumber}>
+                          <span className="font-semibold">
+                            {isAr ? `الصف ${row.rowNumber}:` : `Row ${row.rowNumber}:`}
+                          </span>{' '}
+                          <span>{row.reasonText}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               )}
               <button
                 type="button"
                 disabled={busy === 'csv' || !csvText.trim()}
                 onClick={handleImportCsv}
-                className="mt-3 rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)] disabled:opacity-50"
+                className="mt-3 min-h-[44px] sm:min-h-[36px] rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)] disabled:opacity-50"
               >
-                {busy === 'csv' ? '...' : isAr ? 'استيراد البيانات إلى SQLite' : 'Import to SQLite'}
+                {busy === 'csv' ? (isAr ? 'جارٍ الاستيراد...' : 'Importing...') : isAr ? 'استيراد البيانات' : 'Import Data'}
               </button>
             </section>
           </div>
+
+          {/* Sample Data Cleanup & Strict Clinic Reset */}
+          <section className="rounded-2xl border border-rose-500/30 bg-rose-500/5 p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-rose-700 dark:text-rose-300">
+                {isAr ? 'صيانة البيانات المحلية (إجراءات حساسة)' : 'Local Data Maintenance (Sensitive Actions)'}
+              </h3>
+              <p className="text-xs text-[var(--color-text-muted)] mt-0.5">
+                {isAr
+                  ? 'يمكنك حذف البيانات النموذجية فقط دون المساس بسجلات المرضى الحقيقيين، أو إعادة تعيين بيانات العيادة بعد أخذ نسخة احتياطية تلقائية.'
+                  : 'Remove only sample patients without touching real records, or reset local clinic data after an automatic safety backup.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                disabled={busy === 'purge'}
+                onClick={() => void handlePurgeSampleData()}
+                className="min-h-[44px] sm:min-h-[36px] rounded-xl border border-amber-400 bg-white px-4 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-60"
+              >
+                {busy === 'purge' ? '...' : isAr ? 'حذف البيانات النموذجية فقط' : 'Purge Sample Data Only'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowResetBox((v) => !v)}
+                className="min-h-[44px] sm:min-h-[36px] rounded-xl border border-rose-400 bg-white px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+              >
+                {isAr ? 'إعادة تعيين بيانات العيادة المحلية...' : 'Reset Local Clinic Data...'}
+              </button>
+            </div>
+            {showResetBox && (
+              <div className="rounded-xl border border-rose-400/50 bg-[var(--color-surface)] p-4 space-y-3 max-w-lg">
+                <div className="text-xs font-semibold text-rose-700 dark:text-rose-300">
+                  {isAr
+                    ? 'للتأكيد النهائي (سيتم أخذ نسخة أمان تلقائياً أولاً)، اكتب العبارة التالية حرفياً: RESET_LOCAL_CLINIC'
+                    : 'Type RESET_LOCAL_CLINIC exactly to confirm (a safety backup is created first):'}
+                </div>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={resetConfirmText}
+                  onChange={(e) => setResetConfirmText(e.target.value)}
+                  placeholder="RESET_LOCAL_CLINIC"
+                  className="w-full rounded-lg border border-rose-300 px-3 py-2 font-mono text-xs"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy === 'reset_clinic' || resetConfirmText.trim() !== 'RESET_LOCAL_CLINIC'}
+                    onClick={() => void handleResetClinic()}
+                    className="rounded-lg bg-rose-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
+                  >
+                    {busy === 'reset_clinic' ? '...' : isAr ? 'تأكيد إعادة التعيين' : 'Confirm Reset'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowResetBox(false);
+                      setResetConfirmText('');
+                    }}
+                    className="rounded-lg border border-[var(--color-border)] px-3 py-1.5 text-xs"
+                  >
+                    {isAr ? 'إلغاء' : 'Cancel'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
         </>
       )}
     </div>

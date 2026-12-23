@@ -63,7 +63,6 @@ const ROLE_PERMISSIONS: Record<ClinicRole, string[]> = {
     'reports:view',
   ],
   accountant: [
-    'patients:read',
     'inventory:read',
     'purchasing:manage',
     'finance:read',
@@ -113,7 +112,7 @@ export function hasPermission(req: AuthRequest, permission: string): boolean {
   return Boolean(req.permissions?.includes(permission));
 }
 
-function extractToken(req: Request): { token: string | null; fromCookie: boolean } {
+export function extractToken(req: Request): { token: string | null; fromCookie: boolean } {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const bearer = authHeader.slice('Bearer '.length).trim();
@@ -124,6 +123,37 @@ function extractToken(req: Request): { token: string | null; fromCookie: boolean
     return { token: cookieToken.trim(), fromCookie: true };
   }
   return { token: null, fromCookie: false };
+}
+
+export async function isRequestAuthenticated(req: Request): Promise<boolean> {
+  const { token } = extractToken(req);
+  if (!token || token.startsWith('demo_')) return false;
+  const payload = verifyJwt(token);
+  if (!payload) return false;
+  try {
+    const tokenHash = sha256Hex(token);
+    const [session] = await db
+      .select({ id: localSessions.id, expiresAt: localSessions.expiresAt })
+      .from(localSessions)
+      .where(
+        and(
+          eq(localSessions.id, payload.sid),
+          eq(localSessions.tokenHash, tokenHash),
+          isNull(localSessions.revokedAt),
+        ),
+      )
+      .limit(1);
+    if (!session || session.expiresAt < new Date().toISOString()) return false;
+    const [user] = await db
+      .select({ id: users.id, clinicId: users.clinicId, isActive: users.isActive })
+      .from(users)
+      .where(eq(users.id, payload.sub))
+      .limit(1);
+    if (!user || !user.isActive || user.clinicId !== payload.cid) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function passesCsrfCheck(req: Request): boolean {

@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
 import { db, sqlite, withTx } from '../db/index.ts';
 import {
   allergies,
@@ -32,6 +33,7 @@ import {
   procedureTemplateVersions,
   stockReservations,
   toothFindings,
+  toothHistoryEvents,
   treatmentPlanItems,
   treatmentPlans,
   users,
@@ -42,6 +44,7 @@ import {
   allocateFefoAndConsume,
   captureFxSnapshot,
   computeExecutionCostSnapshot,
+  convertAmountWithFx,
   recordAuditLog,
   reverseExecutionAllocation,
 } from '../services/costing.ts';
@@ -49,11 +52,53 @@ import {
   cancelPendingAppointmentReminders,
   scheduleAppointmentReminders,
 } from './notifications.ts';
-import { addDec, cmpDec, mulDec, subDec, sumDec } from '../lib/decimal.ts';
+import { addDec, cmpDec, mulDec, normalizeCurrencyDb, subDec, sumDec } from '../lib/decimal.ts';
 import { logger } from '../lib/logger.ts';
+import {
+  comparePatientFileNumber,
+  isNonNegativeDecimalString,
+  isPastDateTime,
+  isValidFdiTooth,
+  isValidPhone,
+  isWithinLength,
+  mapTemplateToToothCondition,
+  normalizeNameForCompare,
+  normalizePhoneForCompare,
+  stripInternalUuids,
+  TEXT_LIMITS,
+} from '../lib/validation.ts';
 
 export const clinicalRouter = Router();
 clinicalRouter.use(requireAuth);
+
+function getOptionalIdempotencyKey(raw: string | undefined): string | null {
+  const key = (raw ?? '').trim();
+  if (!key || key.length > 128) return null;
+  return key;
+}
+
+function hashClinicalRequest(endpoint: string, payload: unknown): string {
+  return crypto.createHash('sha256').update(`${endpoint}:${JSON.stringify(payload)}`).digest('hex');
+}
+
+async function checkClinicalIdempotency(
+  tx: Parameters<Parameters<typeof withTx>[0]>[0],
+  clinicId: string,
+  key: string,
+  endpoint: string,
+  requestHash: string,
+): Promise<{ statusCode: number; responseBody: unknown } | null> {
+  const [existing] = await tx
+    .select()
+    .from(idempotencyKeys)
+    .where(and(eq(idempotencyKeys.clinicId, clinicId), eq(idempotencyKeys.key, key)))
+    .limit(1);
+  if (!existing) return null;
+  if (existing.endpoint !== endpoint || (existing.requestHash !== null && existing.requestHash !== requestHash)) {
+    throw new Error('IDEMPOTENCY_CONFLICT:مفتاح منع التكرار مستخدم مسبقاً لطلب مختلف.');
+  }
+  return { statusCode: existing.statusCode, responseBody: existing.responseBody };
+}
 
 // ---------------------------------------------------------------------------
 // 1. CLINIC SETTINGS & CHAIRS (Bootstrap handled by setupRouter)
@@ -254,10 +299,15 @@ clinicalRouter.patch('/staff/:id', requirePermission('clinic:manage'), async (re
 clinicalRouter.get('/patients', requirePermission('patients:read'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    const includeArchived = req.query.includeArchived === '1' || req.query.includeArchived === 'true';
     const patientList = await db
       .select()
       .from(patients)
-      .where(eq(patients.clinicId, clinicId))
+      .where(
+        includeArchived
+          ? eq(patients.clinicId, clinicId)
+          : and(eq(patients.clinicId, clinicId), isNull(patients.archivedAt)),
+      )
       .orderBy(desc(patients.createdAt));
 
     const allAllergies = await db
@@ -267,11 +317,13 @@ clinicalRouter.get('/patients', requirePermission('patients:read'), async (req: 
 
     const histories = await db.select().from(medicalHistories).where(eq(medicalHistories.clinicId, clinicId));
 
-    const enriched = patientList.map((p) => ({
-      ...p,
-      allergies: allAllergies.filter((a) => a.patientId === p.id),
-      medicalHistory: histories.find((h) => h.patientId === p.id) ?? null,
-    }));
+    const enriched = patientList
+      .map((p) => ({
+        ...p,
+        allergies: allAllergies.filter((a) => a.patientId === p.id),
+        medicalHistory: histories.find((h) => h.patientId === p.id) ?? null,
+      }))
+      .sort((a, b) => comparePatientFileNumber(a.fileNumber, b.fileNumber));
 
     res.json({ patients: enriched });
   } catch (error) {
@@ -283,6 +335,7 @@ clinicalRouter.get('/patients', requirePermission('patients:read'), async (req: 
 clinicalRouter.post('/patients', requirePermission('patients:write'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    const optionalKey = getOptionalIdempotencyKey(req.header('Idempotency-Key'));
     const {
       fullName,
       fullNameAr,
@@ -294,14 +347,54 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
       branchId,
       initialAllergy,
       chronicDiseases,
-    } = req.body as Record<string, string>;
+      allowDuplicate,
+    } = req.body as Record<string, unknown> as {
+      fullName?: string;
+      fullNameAr?: string;
+      phone?: string;
+      gender?: string;
+      dateOfBirth?: string;
+      address?: string;
+      primaryDentistId?: string;
+      branchId?: string;
+      initialAllergy?: string;
+      chronicDiseases?: string;
+      allowDuplicate?: boolean;
+    };
 
-    if (!fullNameAr || !phone) {
-      res.status(400).json({ error: 'Patient Arabic name and phone are required' });
+    if (!fullNameAr?.trim() || !phone?.trim()) {
+      res.status(400).json({ error: 'الاسم الكامل ورقم الهاتف مطلوبان.' });
+      return;
+    }
+    if (!isWithinLength(fullNameAr, TEXT_LIMITS.shortName) || !isWithinLength(fullName, TEXT_LIMITS.shortName)) {
+      res.status(400).json({ error: 'الاسم يتجاوز الحد الأقصى المسموح به (120 حرفاً).' });
+      return;
+    }
+    if (!isWithinLength(address, TEXT_LIMITS.address) || !isWithinLength(chronicDiseases, TEXT_LIMITS.notes)) {
+      res.status(400).json({ error: 'أحد الحقول النصية يتجاوز الحد الأقصى المسموح.' });
+      return;
+    }
+    if (!isValidPhone(phone)) {
+      res.status(400).json({ error: 'INVALID_PHONE:رقم الهاتف غير صالح. استخدم أرقاماً ورمز + ومسافات فقط (6 إلى 16 خانة).' });
       return;
     }
 
-    const result = await withTx(async (tx) => {
+    const endpoint = '/api/v1/patients';
+    const requestHash = hashClinicalRequest(endpoint, {
+      fullName: fullName || null,
+      fullNameAr: fullNameAr.trim(),
+      phone: phone.trim(),
+      gender: gender || 'male',
+      dateOfBirth: dateOfBirth || null,
+      allowDuplicate: Boolean(allowDuplicate),
+    });
+
+    const outcome = await withTx(async (tx) => {
+      if (optionalKey) {
+        const replay = await checkClinicalIdempotency(tx, clinicId, optionalKey, endpoint, requestHash);
+        if (replay) return replay;
+      }
+
       if (branchId) {
         const [br] = await tx
           .select({ id: branches.id })
@@ -319,11 +412,36 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
         if (!dent) throw new Error('NOT_FOUND:Primary dentist not found');
       }
 
-      const countRes = await tx
-        .select({ count: sql<number>`count(*)` })
+      if (!allowDuplicate) {
+        const normName = normalizeNameForCompare(fullNameAr);
+        const normPhone = normalizePhoneForCompare(phone);
+        const existingPatients = await tx
+          .select({ id: patients.id, fullNameAr: patients.fullNameAr, phone: patients.phone, fileNumber: patients.fileNumber })
+          .from(patients)
+          .where(and(eq(patients.clinicId, clinicId), isNull(patients.archivedAt)));
+        const duplicate = existingPatients.find(
+          (p) => normalizeNameForCompare(p.fullNameAr) === normName && normalizePhoneForCompare(p.phone) === normPhone,
+        );
+        if (duplicate) {
+          throw new Error(`DUPLICATE_PATIENT:يوجد مريض مسجّل بنفس الاسم ورقم الهاتف (${duplicate.fileNumber}).`);
+        }
+      }
+
+      const existingFileRows = await tx
+        .select({ fileNumber: patients.fileNumber })
         .from(patients)
         .where(eq(patients.clinicId, clinicId));
-      const nextNum = 1001 + Number(countRes[0]?.count || 0);
+      const usedFiles = new Set(existingFileRows.map((r) => r.fileNumber));
+      let maxNum = 1000;
+      for (const row of existingFileRows) {
+        const m = /^PT-(\d+)$/i.exec(row.fileNumber.trim());
+        if (m) {
+          const n = Number(m[1]);
+          if (Number.isFinite(n) && n > maxNum) maxNum = n;
+        }
+      }
+      let nextNum = Math.max(1001, maxNum + 1);
+      while (usedFiles.has(`PT-${nextNum}`)) nextNum++;
       const fileNumber = `PT-${nextNum}`;
 
       const [patient] = await tx
@@ -332,20 +450,21 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
           clinicId,
           branchId: branchId || req.clinicUser!.branchId,
           fileNumber,
-          fullName: fullName || fullNameAr,
-          fullNameAr,
-          phone,
+          fullName: (fullName || fullNameAr).trim(),
+          fullNameAr: fullNameAr.trim(),
+          phone: phone.trim(),
           gender: gender || 'male',
           dateOfBirth: dateOfBirth || null,
-          address: address || null,
+          address: address?.trim() || null,
           primaryDentistId: primaryDentistId || null,
+          isSample: false,
         })
         .returning();
 
       await tx.insert(medicalHistories).values({
         clinicId,
         patientId: patient.id,
-        chronicDiseases: chronicDiseases || null,
+        chronicDiseases: chronicDiseases?.trim() || null,
         updatedBy: req.clinicUser!.id,
       });
 
@@ -375,17 +494,105 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
         afterState: patient,
       });
 
-      return patient;
+      const body = { patient };
+      if (optionalKey) {
+        await tx.insert(idempotencyKeys).values({
+          clinicId,
+          key: optionalKey,
+          endpoint,
+          requestHash,
+          statusCode: 201,
+          responseBody: body,
+        });
+      }
+
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json({ patient: result });
+    res.status(outcome.statusCode).json(outcome.responseBody);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: stripInternalUuids(error.message.replace('NOT_FOUND:', '')) });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('DUPLICATE_PATIENT:')) {
+      res.status(409).json({
+        error: stripInternalUuids(error.message.replace('DUPLICATE_PATIENT:', '')),
+        code: 'DUPLICATE_PATIENT',
+      });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('IDEMPOTENCY_CONFLICT:')) {
+      res.status(409).json({ error: error.message.replace('IDEMPOTENCY_CONFLICT:', '') });
+      return;
+    }
+    console.error('Create patient failed:', error);
+    res.status(500).json({ error: 'تعذر إنشاء ملف المريض.' });
+  }
+});
+
+// Safe soft-archive for patient records (never silently drops linked clinical/financial history)
+clinicalRouter.post('/patients/:id/archive', requirePermission('patients:write'), async (req: AuthRequest, res) => {
+  try {
+    const clinicId = req.clinicId!;
+    const patientId = String(req.params.id);
+    const { confirm, reason } = req.body as { confirm?: boolean; reason?: string };
+
+    const result = await withTx(async (tx) => {
+      const [pat] = await tx
+        .select()
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!pat) throw new Error('NOT_FOUND:لم يتم العثور على المريض.');
+
+      const appts = sqlite
+        .prepare("SELECT count(*) AS cnt FROM appointments WHERE clinic_id = ? AND patient_id = ? AND status NOT IN ('cancelled', 'completed', 'no_show')")
+        .get(clinicId, patientId) as { cnt: number };
+      const openInvoices = sqlite
+        .prepare("SELECT count(*) AS cnt FROM patient_invoices WHERE clinic_id = ? AND patient_id = ? AND status NOT IN ('void', 'paid') AND CAST(balance_due AS REAL) > 0")
+        .get(clinicId, patientId) as { cnt: number };
+
+      if (!confirm) {
+        return {
+          requiresConfirmation: true,
+          warnings: {
+            upcomingAppointments: Number(appts?.cnt || 0),
+            openBalanceInvoices: Number(openInvoices?.cnt || 0),
+          },
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const [updated] = await tx
+        .update(patients)
+        .set({ archivedAt: nowIso, isActive: false })
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .returning();
+
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'PATIENT_ARCHIVED',
+        entityType: 'patient',
+        entityId: patientId,
+        beforeState: pat,
+        afterState: updated,
+        reason: reason?.trim() || 'أرشفة آمنة لملف المريض',
+      });
+
+      return { archived: true, patient: updated };
+    });
+
+    res.json(result);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
       res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
       return;
     }
-    console.error('Create patient failed:', error);
-    res.status(500).json({ error: 'Failed to create patient record.' });
+    console.error('Archive patient failed:', error);
+    res.status(500).json({ error: 'تعذر أرشفة ملف المريض.' });
   }
 });
 
@@ -477,10 +684,12 @@ clinicalRouter.post('/patients/:id/allergies', requirePermission('patients:write
     const clinicId = req.clinicId!;
     const patientId = String(req.params.id);
     const { allergen, severity, reaction } = req.body as Record<string, string>;
-    if (!allergen) {
-      res.status(400).json({ error: 'Allergen name is required' });
+    if (!allergen || !allergen.trim()) {
+      res.status(400).json({ error: 'اسم الحساسية مطلوب' });
       return;
     }
+
+    const normAllergen = allergen.trim().toLowerCase().replace(/\s+/g, ' ');
 
     const created = await withTx(async (tx) => {
       const [patient] = await tx
@@ -490,12 +699,24 @@ clinicalRouter.post('/patients/:id/allergies', requirePermission('patients:write
         .limit(1);
       if (!patient) throw new Error('NOT_FOUND:Patient not found');
 
+      const existingAllergies = await tx
+        .select()
+        .from(allergies)
+        .where(and(eq(allergies.patientId, patientId), eq(allergies.clinicId, clinicId)));
+
+      const duplicate = existingAllergies.find(
+        (a) => a.allergen.trim().toLowerCase().replace(/\s+/g, ' ') === normAllergen
+      );
+      if (duplicate) {
+        throw new Error('DUPLICATE_ALLERGY:عذراً، هذه الحساسية مسجلة مسبقاً لهذا المريض.');
+      }
+
       const [row] = await tx
         .insert(allergies)
         .values({
           clinicId,
           patientId,
-          allergen,
+          allergen: allergen.trim(),
           severity: severity || 'moderate',
           reaction: reaction || null,
         })
@@ -518,6 +739,10 @@ clinicalRouter.post('/patients/:id/allergies', requirePermission('patients:write
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
       res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('DUPLICATE_ALLERGY:')) {
+      res.status(409).json({ error: error.message.replace('DUPLICATE_ALLERGY:', '') });
       return;
     }
     console.error('Add allergy failed:', error);
@@ -653,7 +878,18 @@ clinicalRouter.put('/odontograms/:patientId/tooth', requirePermission('clinical:
     };
 
     if (!toothNumber || !condition) {
-      res.status(400).json({ error: 'toothNumber and condition are required' });
+      res.status(400).json({ error: 'رقم السن والحالة السريرية مطلوبان.' });
+      return;
+    }
+    if (!isValidFdiTooth(toothNumber)) {
+      res.status(400).json({
+        error: 'INVALID_TOOTH_NUMBER:رقم السن غير صالح وفق ترقيم FDI (الأسنان الدائمة 11–48 أو اللبنية 51–85).',
+        code: 'INVALID_TOOTH_NUMBER',
+      });
+      return;
+    }
+    if (!isWithinLength(notes, TEXT_LIMITS.notes)) {
+      res.status(400).json({ error: 'الملاحظة تتجاوز الحد المسموح به.' });
       return;
     }
 
@@ -785,24 +1021,49 @@ clinicalRouter.post('/appointments', requirePermission('appointments:manage'), a
       localEndHHMM,
     } = req.body as Record<string, string>;
 
-    if (!patientId || !dentistId || !chairId || !startTime || !endTime || !reason) {
-      res.status(400).json({ error: 'Missing required appointment fields' });
+    const optionalKey = getOptionalIdempotencyKey(req.header('Idempotency-Key'));
+    const allowPast = Boolean((req.body as { allowPast?: boolean }).allowPast);
+    if (!patientId || !dentistId || !chairId || !startTime || !endTime || !reason?.trim()) {
+      res.status(400).json({ error: 'جميع حقول الموعد المطلوبة يجب تعبئتها.' });
+      return;
+    }
+    if (!isWithinLength(reason, TEXT_LIMITS.reason) || !isWithinLength(notes, TEXT_LIMITS.notes)) {
+      res.status(400).json({ error: 'أحد الحقول النصية يتجاوز الطول المسموح.' });
       return;
     }
 
     const start = new Date(startTime);
     const end = new Date(endTime);
     if (isNaN(start.getTime()) || isNaN(end.getTime()) || end <= start) {
-      res.status(400).json({ error: 'Invalid start/end time range' });
+      res.status(400).json({ error: 'نطاق وقت الموعد غير صالح.' });
       return;
     }
+    const durationMin = (end.getTime() - start.getTime()) / 60_000;
+    if (durationMin < 15) {
+      res.status(400).json({ error: 'الحد الأدنى لمدة الموعد هو 15 دقيقة.' });
+      return;
+    }
+    if (!allowPast && isPastDateTime(start, 10)) {
+      res.status(409).json({
+        error: 'PAST_APPOINTMENT:وقت الموعد في الماضي. يرجى التأكيد إذا كنت ترغب في تسجيل موعد سابق.',
+        code: 'PAST_APPOINTMENT',
+      });
+      return;
+    }
+
+    const endpoint = '/api/v1/appointments';
+    const requestHash = hashClinicalRequest(endpoint, { patientId, dentistId, chairId, startTime: start.toISOString(), endTime: end.toISOString(), reason: reason.trim() });
 
     const effectiveBranchId = branchId || req.clinicUser!.branchId!;
     const checkDay = localDayOfWeek !== undefined ? Number(localDayOfWeek) : start.getUTCDay();
     const checkStartHHMM = localStartHHMM || start.toISOString().slice(11, 16);
     const checkEndHHMM = localEndHHMM || end.toISOString().slice(11, 16);
 
-    const created = await withTx(async (tx) => {
+    const outcome = await withTx(async (tx) => {
+      if (optionalKey) {
+        const replay = await checkClinicalIdempotency(tx, clinicId, optionalKey, endpoint, requestHash);
+        if (replay) return replay;
+      }
       // Verify every referenced entity belongs to the current clinic
       const [br] = await tx
         .select({ id: branches.id })
@@ -921,21 +1182,37 @@ clinicalRouter.post('/appointments', requirePermission('appointments:manage'), a
         startTime: start,
       });
 
-      return appt;
+      const body = { appointment: appt };
+      if (optionalKey) {
+        await tx.insert(idempotencyKeys).values({
+          clinicId,
+          key: optionalKey,
+          endpoint,
+          requestHash,
+          statusCode: 201,
+          responseBody: body,
+        });
+      }
+
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json({ appointment: created });
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
-      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      res.status(404).json({ error: stripInternalUuids(error.message.replace('NOT_FOUND:', '')) });
       return;
     }
     if (error instanceof Error && error.message.startsWith('CONFLICT:')) {
-      res.status(409).json({ error: error.message.replace('CONFLICT:', '') });
+      res.status(409).json({ error: stripInternalUuids(error.message.replace('CONFLICT:', '')) });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('IDEMPOTENCY_CONFLICT:')) {
+      res.status(409).json({ error: error.message.replace('IDEMPOTENCY_CONFLICT:', '') });
       return;
     }
     console.error('Create appointment failed:', error);
-    res.status(500).json({ error: 'Failed to book appointment.' });
+    res.status(500).json({ error: 'تعذر حجز الموعد.' });
   }
 });
 
@@ -1366,8 +1643,16 @@ clinicalRouter.post(
         materialsSpec?: Array<{ materialId: string; quantityBase: string; unitCode: string }>;
       };
 
-      if (!code?.trim() || !nameAr?.trim() || !defaultPrice || cmpDec(defaultPrice, '0') < 0) {
-        res.status(400).json({ error: 'code, nameAr, and valid defaultPrice are required' });
+      if (!code?.trim() || !nameAr?.trim() || !isNonNegativeDecimalString(defaultPrice, true)) {
+        res.status(400).json({ error: 'NEGATIVE_AMOUNT:الرمز والاسم وسعر غير سالب مطلوبة.' });
+        return;
+      }
+      if (
+        (estimatedLaborCost !== undefined && !isNonNegativeDecimalString(estimatedLaborCost, true)) ||
+        (estimatedExternalCost !== undefined && !isNonNegativeDecimalString(estimatedExternalCost, true)) ||
+        (estimatedOverheadCost !== undefined && !isNonNegativeDecimalString(estimatedOverheadCost, true))
+      ) {
+        res.status(400).json({ error: 'NEGATIVE_AMOUNT:تكاليف القالب يجب أن تكون قيماً موجبة أو صفراً.' });
         return;
       }
 
@@ -1515,6 +1800,98 @@ clinicalRouter.post(
 );
 
 // Treatment Plans (ESTIMATES ONLY — never consumes stock or bills!)
+// Edit material BOM links on the active procedure template version
+clinicalRouter.put(
+  '/procedure-templates/:id/bom',
+  requirePermission('clinical:write'),
+  async (req: AuthRequest, res) => {
+    try {
+      const clinicId = req.clinicId!;
+      const templateId = String(req.params.id);
+      const { materialsSpec } = req.body as {
+        materialsSpec?: Array<{ materialId: string; quantityBase: string; isRequired?: boolean }>;
+      };
+      if (!Array.isArray(materialsSpec)) {
+        res.status(400).json({ error: 'قائمة المواد غير صالحة.' });
+        return;
+      }
+
+      for (const spec of materialsSpec) {
+        if (!spec.materialId || !spec.quantityBase || !isNonNegativeDecimalString(spec.quantityBase, false)) {
+          res.status(400).json({
+            error: 'INVALID_BOM_ITEM:يجب اختيار مادة صالحة وكمية موجبة لكل بند.',
+          });
+          return;
+        }
+      }
+
+      const updated = await withTx(async (tx) => {
+        const [tpl] = await tx
+          .select()
+          .from(procedureTemplates)
+          .where(and(eq(procedureTemplates.id, templateId), eq(procedureTemplates.clinicId, clinicId)))
+          .limit(1);
+        if (!tpl) throw new Error('NOT_FOUND:قالب الإجراء غير موجود.');
+
+        const normalizedSpec: Array<{ materialId: string; quantityBase: string; unitCode: string }> = [];
+        for (const spec of materialsSpec) {
+          const [mat] = await tx
+            .select({ id: materials.id, baseUnitCode: materials.baseUnitCode })
+            .from(materials)
+            .where(and(eq(materials.id, spec.materialId), eq(materials.clinicId, clinicId)))
+            .limit(1);
+          if (!mat) throw new Error('NOT_FOUND:إحدى المواد غير موجودة في مخزون العيادة.');
+          normalizedSpec.push({
+            materialId: mat.id,
+            quantityBase: spec.quantityBase,
+            unitCode: mat.baseUnitCode,
+          });
+        }
+
+        const [ver] = await tx
+          .select()
+          .from(procedureTemplateVersions)
+          .where(
+            and(
+              eq(procedureTemplateVersions.templateId, tpl.id),
+              eq(procedureTemplateVersions.versionNumber, tpl.currentVersionNumber),
+              eq(procedureTemplateVersions.clinicId, clinicId),
+            ),
+          )
+          .limit(1);
+        if (!ver) throw new Error('NOT_FOUND:إصدار قالب الإجراء غير موجود.');
+
+        const [savedVer] = await tx
+          .update(procedureTemplateVersions)
+          .set({ materialsSpec: normalizedSpec })
+          .where(eq(procedureTemplateVersions.id, ver.id))
+          .returning();
+
+        await recordAuditLog(tx, {
+          clinicId,
+          actorUserId: req.clinicUser!.id,
+          actorEmail: req.clinicUser!.email,
+          action: 'TEMPLATE_BOM_UPDATED',
+          entityType: 'procedure_template',
+          entityId: tpl.id,
+          afterState: { versionNumber: savedVer.versionNumber, materialsCount: materialsSpec.length },
+        });
+
+        return { template: tpl, version: savedVer };
+      });
+
+      res.json(updated);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+        return;
+      }
+      console.error('Update template BOM failed:', error);
+      res.status(500).json({ error: 'تعذر تحديث قائمة المواد المرتبطة بالإجراء.' });
+    }
+  },
+);
+
 clinicalRouter.get('/treatment-plans', requirePermission('patients:read'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
@@ -1547,8 +1924,19 @@ clinicalRouter.post('/treatment-plans', requirePermission('clinical:write'), asy
     };
 
     if (!patientId || !title) {
-      res.status(400).json({ error: 'patientId and title are required' });
+      res.status(400).json({ error: 'المريض وعنوان خطة العلاج مطلوبان.' });
       return;
+    }
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        if (item.toothNumber && item.toothNumber.trim() !== '' && !isValidFdiTooth(item.toothNumber)) {
+          res.status(400).json({
+            error: 'INVALID_TOOTH_NUMBER:رقم السن غير صالح وفق ترقيم FDI (الأسنان الدائمة 11–48 واللبنية 51–85 ضمن النطاقات الصالحة فقط).',
+            code: 'INVALID_TOOTH_NUMBER',
+          });
+          return;
+        }
+      }
     }
 
     const effectiveDentistId = dentistId || req.clinicUser!.id;
@@ -1691,7 +2079,22 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
     };
 
     if (!encounterId || !patientId || !templateId) {
-      res.status(400).json({ error: 'encounterId, patientId, and templateId are required' });
+      res.status(400).json({ error: 'الزيارة والمريض وقالب الإجراء مطلوبة.' });
+      return;
+    }
+    if (toothNumber && !isValidFdiTooth(toothNumber)) {
+      res.status(400).json({
+        error: 'INVALID_TOOTH_NUMBER:رقم السن غير صالح وفق ترقيم FDI (11–48 أو 51–85).',
+        code: 'INVALID_TOOTH_NUMBER',
+      });
+      return;
+    }
+    if (agreedPrice !== undefined && agreedPrice !== '' && !isNonNegativeDecimalString(agreedPrice, true)) {
+      res.status(400).json({ error: 'NEGATIVE_AMOUNT:لا يُسمح بسعر إجراء سالب حتى في المسودة.' });
+      return;
+    }
+    if (externalLabCost !== undefined && externalLabCost !== '' && !isNonNegativeDecimalString(externalLabCost, true)) {
+      res.status(400).json({ error: 'NEGATIVE_AMOUNT:تكلفة المخبر الخارجي لا يمكن أن تكون سالبة.' });
       return;
     }
 
@@ -1701,7 +2104,7 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
       .where(and(eq(procedureTemplates.id, templateId), eq(procedureTemplates.clinicId, clinicId)))
       .limit(1);
     if (!tpl) {
-      res.status(404).json({ error: 'Procedure template not found' });
+      res.status(404).json({ error: 'قالب الإجراء غير موجود.' });
       return;
     }
 
@@ -1716,7 +2119,7 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
       )
       .limit(1);
     if (!ver) {
-      res.status(404).json({ error: 'Template version not found' });
+      res.status(404).json({ error: 'إصدار قالب الإجراء غير موجود.' });
       return;
     }
 
@@ -1724,8 +2127,21 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
     const price = agreedPrice || ver.defaultPrice;
     const effectiveDentistId = dentistId || req.clinicUser!.id;
     const effectiveBranchId = req.clinicUser!.branchId!;
+    const optionalKey = getOptionalIdempotencyKey(req.header('Idempotency-Key'));
+    const endpoint = '/api/v1/executions';
+    const requestHash = hashClinicalRequest(endpoint, {
+      encounterId,
+      patientId,
+      templateId,
+      toothNumber: toothNumber || null,
+      agreedPrice: price,
+    });
 
-    const created = await withTx(async (tx) => {
+    const outcome = await withTx(async (tx) => {
+      if (optionalKey) {
+        const replay = await checkClinicalIdempotency(tx, clinicId, optionalKey, endpoint, requestHash);
+        if (replay) return replay;
+      }
       const [pat] = await tx
         .select({ id: patients.id })
         .from(patients)
@@ -1780,7 +2196,9 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
         throw new Error(`MISSING_FX: لا يوجد سعر صرف نشط من ${execCurrency} إلى USD`);
       }
 
-      const reportingPrice = mulDec(price, fx.rate, 4);
+      const normalizedPrice = normalizeCurrencyDb(price, execCurrency);
+      const normalizedExternalLab = normalizeCurrencyDb(externalLabCost || '0', 'USD');
+      const reportingPrice = convertAmountWithFx(normalizedPrice, fx, 'USD', true);
       const [exec] = await tx
         .insert(procedureExecutions)
         .values({
@@ -1796,26 +2214,42 @@ clinicalRouter.post('/executions', requirePermission('clinical:write'), async (r
           toothNumber: toothNumber || null,
           status: 'draft',
           durationMinutes: Number(durationMinutes) || ver.estimatedMinutes,
-          agreedPrice: price,
+          agreedPrice: normalizedPrice,
           currencyCode: execCurrency,
           fxSnapshotId: fx.snapshotId,
           reportingPrice,
-          externalLabCost: externalLabCost || '0.0000',
+          externalLabCost: normalizedExternalLab,
           notes: notes || null,
         })
         .returning();
 
-      return exec;
+      const body = { execution: exec };
+      if (optionalKey) {
+        await tx.insert(idempotencyKeys).values({
+          clinicId,
+          key: optionalKey,
+          endpoint,
+          requestHash,
+          statusCode: 201,
+          responseBody: body,
+        });
+      }
+
+      return { statusCode: 201, responseBody: body };
     });
 
-    res.status(201).json({ execution: created });
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
-      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      res.status(404).json({ error: stripInternalUuids(error.message.replace('NOT_FOUND:', '')) });
+      return;
+    }
+    if (error instanceof Error && error.message.startsWith('IDEMPOTENCY_CONFLICT:')) {
+      res.status(409).json({ error: error.message.replace('IDEMPOTENCY_CONFLICT:', '') });
       return;
     }
     console.error('Create execution failed:', error);
-    res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to create execution.' });
+    res.status(400).json({ error: stripInternalUuids(error instanceof Error ? error.message : 'تعذر إنشاء الإجراء العلاجي.') });
   }
 });
 
@@ -1875,7 +2309,10 @@ clinicalRouter.post(
           .limit(1);
 
         const effectiveDuration = durationMinutes ? Number(durationMinutes) : exec.durationMinutes;
-        const effectiveExtCost = externalLabCost !== undefined ? externalLabCost : exec.externalLabCost;
+        const effectiveExtCost = normalizeCurrencyDb(
+          externalLabCost !== undefined ? externalLabCost : exec.externalLabCost,
+          'USD',
+        );
 
         await tx
           .update(procedureExecutions)
@@ -1922,6 +2359,84 @@ clinicalRouter.post(
             .update(treatmentPlanItems)
             .set({ status: 'completed' })
             .where(eq(treatmentPlanItems.id, exec.planItemId));
+        }
+
+        // P2-7: Auto-update odontogram tooth condition upon execution approval
+        if (exec.toothNumber && isValidFdiTooth(exec.toothNumber)) {
+          const [tplRow] = await tx
+            .select()
+            .from(procedureTemplates)
+            .where(and(eq(procedureTemplates.id, exec.templateId), eq(procedureTemplates.clinicId, clinicId)))
+            .limit(1);
+          const nextCondition = mapTemplateToToothCondition(
+            `${tplRow?.category ?? ''} ${tplRow?.code ?? ''} ${tplRow?.name ?? ''} ${tplRow?.nameAr ?? ''}`,
+          );
+          if (nextCondition) {
+            let [odo] = await tx
+              .select()
+              .from(odontograms)
+              .where(and(eq(odontograms.patientId, exec.patientId), eq(odontograms.clinicId, clinicId)))
+              .limit(1);
+            if (!odo) {
+              [odo] = await tx
+                .insert(odontograms)
+                .values({
+                  clinicId,
+                  patientId: exec.patientId,
+                  scheme: 'FDI',
+                  dentitionType: ['5', '6', '7', '8'].includes(exec.toothNumber[0]) ? 'primary' : 'permanent',
+                })
+                .returning();
+            }
+            const [existingFinding] = await tx
+              .select()
+              .from(toothFindings)
+              .where(
+                and(
+                  eq(toothFindings.clinicId, clinicId),
+                  eq(toothFindings.odontogramId, odo.id),
+                  eq(toothFindings.toothNumber, exec.toothNumber),
+                ),
+              )
+              .limit(1);
+            const nowIso = new Date().toISOString();
+            if (existingFinding) {
+              await tx
+                .update(toothFindings)
+                .set({
+                  condition: nextCondition,
+                  notes: existingFinding.notes
+                    ? `${existingFinding.notes} | تم التنفيذ: ${tplRow?.nameAr ?? ''}`
+                    : `تم التنفيذ: ${tplRow?.nameAr ?? ''}`,
+                  recordedBy: req.clinicUser!.id,
+                  updatedAt: nowIso,
+                })
+                .where(and(eq(toothFindings.id, existingFinding.id), eq(toothFindings.clinicId, clinicId)));
+            } else {
+              await tx.insert(toothFindings).values({
+                clinicId,
+                odontogramId: odo.id,
+                patientId: exec.patientId,
+                toothNumber: exec.toothNumber,
+                condition: nextCondition,
+                surfaces: [],
+                notes: `تم التنفيذ: ${tplRow?.nameAr ?? ''}`,
+                recordedBy: req.clinicUser!.id,
+              });
+            }
+            await tx.insert(toothHistoryEvents).values({
+              clinicId,
+              patientId: exec.patientId,
+              toothNumber: exec.toothNumber,
+              condition: nextCondition,
+              surfaces: existingFinding?.surfaces ?? [],
+              status: 'completed',
+              executionId: exec.id,
+              procedureName: tplRow?.nameAr ?? null,
+              notes: `تحديث تلقائي بعد اعتماد الإجراء: ${tplRow?.nameAr ?? ''}`,
+              recordedBy: req.clinicUser!.id,
+            });
+          }
         }
 
         const snapshot = await computeExecutionCostSnapshot(tx, clinicId, executionId);

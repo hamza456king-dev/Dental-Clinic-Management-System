@@ -45,11 +45,14 @@ import type {
   ProcedureTemplate,
   PurchaseInvoice,
   ReportSummary,
+  ReportVarianceBreakdown,
   StockMovement,
   Supplier,
   TreatmentPlan,
 } from './types/clinic.ts';
 import { t } from './i18n/translations.ts';
+import { formatRoleLabel } from './i18n/statusLabels.ts';
+import { canAccessTab, canViewFinancialSummary, VALID_NAV_TABS } from './lib/rbac.ts';
 import { AuthGate } from './components/AuthGate.tsx';
 import { DentalBrandMark } from './components/DentalBrandMark.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
@@ -58,10 +61,6 @@ import { PatientsView } from './components/PatientsView.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { GlobalSearchModal } from './components/GlobalSearchModal.tsx';
 import { ScreenLockOverlay } from './components/ScreenLockOverlay.tsx';
-
-const DemoSandboxShell = lazy(() =>
-  import('./components/DemoSandboxShell.tsx').then((m) => ({ default: m.DemoSandboxShell })),
-);
 
 const PatientFileView = lazy(() =>
   import('./components/PatientFileView.tsx').then((m) => ({ default: m.PatientFileView })),
@@ -102,10 +101,17 @@ export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
   const [screenLocked, setScreenLocked] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [demoToken, setDemoToken] = useState<string | null>(null);
-  const [demoBusy, setDemoBusy] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [activeTab, setActiveTabState] = useState<NavTab>(() => {
+    const raw = window.location.hash.replace(/^#\/?/, '').trim();
+    if (raw && (VALID_NAV_TABS as string[]).includes(raw)) return raw as NavTab;
+    return 'dashboard';
+  });
+  const [notFoundRoute, setNotFoundRoute] = useState<string | null>(() => {
+    const raw = window.location.hash.replace(/^#\/?/, '').trim();
+    if (raw && !(VALID_NAV_TABS as string[]).includes(raw)) return raw;
+    return null;
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [selectedPatientId, setSelectedPatientId] = useState<string | null>(null);
@@ -147,12 +153,81 @@ export default function App() {
   const [inventoryValuation, setInventoryValuation] = useState<InventoryValuationRow[]>([]);
   const [materialUsage, setMaterialUsage] = useState<MaterialUsageRow[]>([]);
   const [snapshots, setSnapshots] = useState<CostSnapshot[]>([]);
+  const [varianceBreakdown, setVarianceBreakdown] = useState<ReportVarianceBreakdown | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [notificationJobs, setNotificationJobs] = useState<NotificationJob[]>([]);
 
   const showToast = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
     setToast({ msg, type });
     setTimeout(() => setToast(null), 3600);
+  }, []);
+
+  const lastFetchRef = useRef<number>(0);
+  const fetchWorkspaceRef = useRef<() => Promise<void>>(() => Promise.resolve());
+
+  const setActiveTab = useCallback((tab: NavTab) => {
+    setNotFoundRoute(null);
+    setActiveTabState(tab);
+    const targetHash = `#${tab}`;
+    if (window.location.hash !== targetHash) {
+      window.history.pushState({ tab }, '', targetHash);
+    }
+    if (authenticated) {
+      const now = Date.now();
+      if (now - lastFetchRef.current > 2000) {
+        lastFetchRef.current = now;
+        void fetchWorkspaceRef.current();
+      }
+    }
+  }, [authenticated]);
+
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible' && authenticated) {
+        const activeEl = document.activeElement;
+        const isEditing = activeEl && (
+          activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.closest('[role="dialog"]') ||
+          activeEl.closest('form')
+        );
+        if (!isEditing) {
+          const now = Date.now();
+          if (now - lastFetchRef.current > 4000) {
+            lastFetchRef.current = now;
+            void fetchWorkspaceRef.current();
+          }
+        }
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [authenticated]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const raw = window.location.hash.replace(/^#\/?/, '').trim();
+      if (!raw) {
+        setNotFoundRoute(null);
+        setActiveTabState('dashboard');
+      } else if ((VALID_NAV_TABS as string[]).includes(raw)) {
+        setNotFoundRoute(null);
+        setActiveTabState(raw as NavTab);
+      } else {
+        setNotFoundRoute(raw);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('hashchange', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('hashchange', onPopState);
+    };
   }, []);
 
   useEffect(() => {
@@ -214,7 +289,12 @@ export default function App() {
     try {
       const status = await apiFetch<{ needsSetup: boolean; authenticated: boolean }>('/auth/status');
       setNeedsInitialSetup(Boolean(status.needsSetup));
-      setAuthenticated(Boolean(status.authenticated));
+      if (status.authenticated) {
+        setAuthenticated(true);
+      } else {
+        setAuthToken(null);
+        setAuthenticated(false);
+      }
     } catch {
       setAuthenticated(false);
     } finally {
@@ -296,6 +376,7 @@ export default function App() {
         setInventoryValuation(repD.inventoryValuationByMaterial || []);
         setMaterialUsage(repD.materialUsageByApprovedExecutions || []);
         setSnapshots(repD.profitabilitySnapshots || []);
+        setVarianceBreakdown(repD.varianceBreakdown || null);
         setAuditLogs(repD.auditLogs || []);
       }
       if (notifD) setNotificationJobs(notifD.jobs || []);
@@ -318,7 +399,47 @@ export default function App() {
     setAuthenticated(false);
     setScreenLocked(false);
     setBootstrap(null);
+    setSelectedPatientId(null);
     setOpenedPatientFileId(null);
+    setPatients([]);
+    setAppointments([]);
+    setEncounters([]);
+    setTemplates([]);
+    setTreatmentPlans([]);
+    setExecutions([]);
+    setMaterials([]);
+    setLots([]);
+    setMovements([]);
+    setSuppliers([]);
+    setPurchaseInvoices([]);
+    setInvoices([]);
+    setPayments([]);
+    setExpenses([]);
+    setCashAccounts([]);
+    setCashClosings([]);
+    setExchangeRates([]);
+    setInventoryValuation([]);
+    setMaterialUsage([]);
+    setSnapshots([]);
+    setVarianceBreakdown(null);
+    setAuditLogs([]);
+    setNotificationJobs([]);
+    setSummary({
+      totalProductionUSD: '0.00',
+      totalCollectionsUSD: '0.00',
+      totalReceivablesUSD: '0.00',
+      totalExpensesUSD: '0.00',
+      totalActualCostUSD: '0.00',
+      totalProfitUSD: '0.00',
+      totalInventoryValuationUSD: '0.00',
+      totalEstimatedPlanCostUSD: '0.00',
+      incompleteSnapshotCount: 0,
+    });
+    setActiveTabState('dashboard');
+    setNotFoundRoute(null);
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
   };
 
   const handleThemeChange = (next: 'light' | 'dark') => {
@@ -335,56 +456,9 @@ export default function App() {
     }
   };
 
-  const handleEnterDemo = async () => {
-    setDemoBusy(true);
-    try {
-      const res = await fetch('/api/v1/demo/session', { method: 'POST' });
-      if (!res.ok) {
-        throw new Error(lang === 'ar' ? 'تعذر إنشاء جلسة الوضع التجريبي.' : 'Failed to start demo session.');
-      }
-      const data = (await res.json()) as { demoToken?: string };
-      if (!data.demoToken) {
-        throw new Error(lang === 'ar' ? 'استجابة غير صالحة من الخادم التجريبي.' : 'Invalid demo session response.');
-      }
-      setDemoToken(data.demoToken);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Demo error', 'error');
-    } finally {
-      setDemoBusy(false);
-    }
-  };
-
-  const handleExitDemo = () => {
-    const token = demoToken;
-    setDemoToken(null);
-    if (token) {
-      fetch('/api/v1/demo/session', {
-        method: 'DELETE',
-        headers: { 'X-Demo-Session': token },
-      }).catch(() => {});
-    }
-  };
-
-  if (demoToken) {
-    return (
-      <ErrorBoundary lang={lang}>
-        <Suspense
-          fallback={
-            <div className="min-h-screen bg-[var(--color-app-bg)] flex items-center justify-center text-sm text-[var(--color-text-muted)]">
-              {t(lang, 'loadingWorkspace')}
-            </div>
-          }
-        >
-          <DemoSandboxShell
-            lang={lang}
-            demoToken={demoToken}
-            onToggleLang={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))}
-            onExit={handleExitDemo}
-          />
-        </Suspense>
-      </ErrorBoundary>
-    );
-  }
+  useEffect(() => {
+    fetchWorkspaceRef.current = fetchWorkspace;
+  }, [fetchWorkspace]);
 
   if (authChecking) {
     return (
@@ -406,8 +480,6 @@ export default function App() {
             setAuthenticated(true);
             lastActivityRef.current = Date.now();
           }}
-          onEnterDemo={() => void handleEnterDemo()}
-          demoBusy={demoBusy}
         />
         {toast && (
           <div
@@ -424,7 +496,7 @@ export default function App() {
     );
   }
 
-  const navItems: Array<{ id: NavTab; labelKey: string; labelAr?: string; labelEn?: string; icon: typeof LayoutDashboard }> = [
+  const allNavItems: Array<{ id: NavTab; labelKey: string; labelAr?: string; labelEn?: string; icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', labelKey: 'navDashboard', icon: LayoutDashboard },
     { id: 'appointments', labelKey: 'navAppointments', icon: Calendar },
     { id: 'patients', labelKey: 'navPatients', icon: Users },
@@ -436,25 +508,52 @@ export default function App() {
     { id: 'settings', labelKey: 'navSettings', labelAr: 'الإعدادات والنسخ', labelEn: 'Settings & Backup', icon: Settings },
   ];
 
-  const activeNav = navItems.find((n) => n.id === activeTab) || navItems[0];
+  const userRole = bootstrap?.user.role;
+  const userPermissions = bootstrap?.permissions ?? [];
+  const navItems = bootstrap
+    ? allNavItems.filter((item) => canAccessTab(item.id, userRole, userPermissions))
+    : allNavItems.slice(0, 1);
+
+  const isCurrentTabAllowed = !bootstrap || canAccessTab(activeTab, userRole, userPermissions);
+  const canViewFinancials = canViewFinancialSummary(userRole, userPermissions);
+  const canManageFinance =
+    userRole !== 'receptionist' &&
+    (userPermissions.includes('finance:fx') || userPermissions.includes('reports:view'));
+  const canViewInventory = userPermissions.includes('inventory:read');
+  const clinicCurrency = bootstrap?.clinic.reportingCurrency || bootstrap?.clinic.baseCurrency || 'USD';
+  const activeNav = navItems.find((n) => n.id === activeTab) || navItems[0] || allNavItems[0];
   const getNavLabel = (item: typeof activeNav) =>
     item.labelAr && item.labelEn ? (lang === 'ar' ? item.labelAr : item.labelEn) : t(lang, item.labelKey);
 
   return (
-    <div dir={lang === 'ar' ? 'rtl' : 'ltr'} className="min-h-screen bg-[var(--color-app-bg)] text-[var(--color-text-main)] flex">
-      {/* Desktop & Collapsible Sidebar */}
+    <div dir={lang === 'ar' ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full overflow-x-clip bg-[var(--color-app-bg)] text-[var(--color-text-main)] flex">
+      {/* Desktop & Collapsible Sidebar (lg+ so 768px tablet gets full width + clean slide-over drawer) */}
       <aside
-        className={`hidden md:flex shrink-0 flex-col border-e border-[var(--color-border)] bg-[var(--color-surface)] transition-all duration-200 ${
-          sidebarCollapsed ? 'w-[72px]' : 'w-60 lg:w-64'
+        className={`hidden lg:flex shrink-0 flex-col border-e border-[var(--color-border)] bg-[var(--color-surface)] transition-all duration-200 ${
+          sidebarCollapsed ? 'w-[72px]' : 'w-[268px]'
         }`}
       >
-        <div className="h-16 px-3.5 flex items-center justify-between border-b border-[var(--color-border)]">
-          {!sidebarCollapsed && <DentalBrandMark lang={lang} size="sm" />}
+        <div className="h-16 px-3.5 flex items-center justify-between gap-2 border-b border-[var(--color-border)]">
+          {!sidebarCollapsed && (
+            <div className="min-w-0 flex-1">
+              <DentalBrandMark lang={lang} size="sm" />
+            </div>
+          )}
           <button
             type="button"
             onClick={() => setSidebarCollapsed((c) => !c)}
-            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            className="h-8 w-8 rounded-lg inline-flex items-center justify-center text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text-main)] mx-auto"
+            aria-label={
+              lang === 'ar'
+                ? sidebarCollapsed
+                  ? 'توسيع القائمة الجانبية'
+                  : 'طي القائمة الجانبية'
+                : sidebarCollapsed
+                  ? 'Expand sidebar'
+                  : 'Collapse sidebar'
+            }
+            className={`h-9 w-9 shrink-0 rounded-lg inline-flex items-center justify-center text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text-main)] ${
+              sidebarCollapsed ? 'mx-auto' : ''
+            }`}
           >
             {sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
           </button>
@@ -468,7 +567,7 @@ export default function App() {
             <div className="text-[11px] text-[var(--color-text-muted)] mt-0.5 truncate">
               {bootstrap ? (lang === 'ar' ? bootstrap.user.fullNameAr : bootstrap.user.fullName) : ''}
               {' · '}
-              <span className="font-mono">{bootstrap?.user.role ?? ''}</span>
+              <span>{formatRoleLabel(bootstrap?.user.role, lang)}</span>
             </div>
           </div>
         )}
@@ -493,7 +592,7 @@ export default function App() {
                 } ${sidebarCollapsed ? 'justify-center px-0' : ''}`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                {!sidebarCollapsed && <span>{getNavLabel(item)}</span>}
+                {!sidebarCollapsed && <span className="truncate">{getNavLabel(item)}</span>}
               </button>
             );
           })}
@@ -514,17 +613,36 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Drawer */}
+      {/* Mobile & Tablet (<1024px) Slide-over Navigation Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 md:hidden flex">
-          <div className="fixed inset-0 bg-slate-900/50" onClick={() => setMobileMenuOpen(false)} />
-          <aside className="relative w-64 max-w-[80vw] bg-[var(--color-surface)] h-full flex flex-col border-e border-[var(--color-border)] z-10">
-            <div className="h-16 px-4 flex items-center justify-between border-b border-[var(--color-border)]">
-              <DentalBrandMark lang={lang} size="sm" />
-              <button type="button" onClick={() => setMobileMenuOpen(false)} className="p-1.5 text-[var(--color-text-muted)]">
+        <div className="fixed inset-0 z-50 lg:hidden flex overflow-hidden">
+          <div className="fixed inset-0 bg-slate-900/55" onClick={() => setMobileMenuOpen(false)} />
+          <aside className="relative w-[min(85vw,320px)] max-w-[min(85vw,320px)] bg-[var(--color-surface)] h-full overflow-y-auto flex flex-col border-e border-[var(--color-border)] z-10 shadow-2xl">
+            <div className="min-h-16 px-4 py-2 flex items-center justify-between gap-2 border-b border-[var(--color-border)]">
+              <div className="min-w-0 flex-1">
+                <DentalBrandMark lang={lang} size="sm" />
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label={lang === 'ar' ? 'إغلاق القائمة' : 'Close menu'}
+                className="min-h-[44px] min-w-[44px] shrink-0 inline-flex items-center justify-center rounded-lg text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)]"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
+
+            <div className="px-4 py-3 border-b border-[var(--color-border)]">
+              <div className="text-xs font-semibold text-[var(--color-text-main)] truncate">
+                {bootstrap ? (lang === 'ar' ? bootstrap.clinic.nameAr : bootstrap.clinic.name) : '...'}
+              </div>
+              <div className="text-[11px] text-[var(--color-text-muted)] mt-0.5 truncate">
+                {bootstrap ? (lang === 'ar' ? bootstrap.user.fullNameAr : bootstrap.user.fullName) : ''}
+                {' · '}
+                <span>{formatRoleLabel(bootstrap?.user.role, lang)}</span>
+              </div>
+            </div>
+
             <nav className="flex-1 p-3 space-y-1">
               {navItems.map((item) => {
                 const Icon = item.icon;
@@ -537,47 +655,74 @@ export default function App() {
                       if (item.id !== 'patients') setOpenedPatientFileId(null);
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
-                      activeTab === item.id ? 'bg-[var(--color-primary-soft)] text-[var(--color-primary)]' : 'text-[var(--color-text-muted)]'
+                    className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-start ${
+                      activeTab === item.id ? 'bg-[var(--color-primary-soft)] text-[var(--color-primary)] font-semibold' : 'text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)]'
                     }`}
                   >
-                    <Icon className="h-4 w-4" />
-                    <span>{getNavLabel(item)}</span>
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{getNavLabel(item)}</span>
                   </button>
                 );
               })}
             </nav>
+
+            <div className="p-3 border-t border-[var(--color-border)] space-y-2">
+              {canAccessTab('appointments', userRole, userPermissions) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('appointments');
+                    setMobileMenuOpen(false);
+                  }}
+                  className="w-full min-h-[44px] flex items-center justify-center rounded-lg bg-[var(--color-primary)] px-3 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+                >
+                  {t(lang, 'bookAppointment')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void handleLogout();
+                }}
+                className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+              >
+                <LogOut className="h-4 w-4 shrink-0" />
+                <span>{t(lang, 'signOut')}</span>
+              </button>
+            </div>
           </aside>
         </div>
       )}
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 bg-[var(--color-surface)] border-b border-[var(--color-border)] px-4 md:px-8 flex items-center justify-between gap-4 print:hidden">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="min-h-16 h-auto py-2 bg-[var(--color-surface)] border-b border-[var(--color-border)] px-3 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-2 print:hidden">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="md:hidden p-2 rounded-lg text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)]"
-              aria-label="Menu"
+              className="lg:hidden min-h-[44px] min-w-[44px] shrink-0 inline-flex items-center justify-center rounded-lg text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)]"
+              aria-label={lang === 'ar' ? 'القائمة' : 'Menu'}
             >
               <Menu className="h-5 w-5" />
             </button>
-            <h1 className="text-base font-semibold text-[var(--color-text-main)] truncate">
+            <h1 className="text-sm sm:text-base font-semibold text-[var(--color-text-main)] leading-snug break-words">
               {getNavLabel(activeNav)}
             </h1>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              className="inline-flex items-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-1.5 text-xs text-[var(--color-text-muted)] hover:border-[var(--color-primary)]"
+              className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-0 inline-flex items-center justify-center gap-2 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 sm:px-3 py-1.5 text-xs text-[var(--color-text-muted)] hover:border-[var(--color-primary)]"
               title="Ctrl+K"
+              aria-label={lang === 'ar' ? 'بحث سريع' : 'Search'}
             >
-              <Search className="h-3.5 w-3.5" />
+              <Search className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
               <span className="hidden sm:inline">{lang === 'ar' ? 'بحث سريع' : 'Search'}</span>
-              <kbd className="hidden sm:inline rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-1 font-mono text-[10px]">
+              <kbd className="hidden md:inline rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-1 font-mono text-[10px]">
                 Ctrl+K
               </kbd>
             </button>
@@ -585,8 +730,8 @@ export default function App() {
             <button
               type="button"
               onClick={() => handleThemeChange(theme === 'dark' ? 'light' : 'dark')}
-              aria-label="Toggle theme"
-              className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-1.5 text-[var(--color-text-muted)] hover:text-[var(--color-primary)]"
+              aria-label={lang === 'ar' ? 'تبديل المظهر' : 'Toggle theme'}
+              className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] inline-flex items-center justify-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-1.5 text-[var(--color-text-muted)] hover:text-[var(--color-primary)]"
             >
               {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
@@ -594,7 +739,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-medium text-[var(--color-text-main)] hover:bg-[var(--color-primary-soft)] whitespace-nowrap shrink-0"
+              className="min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-xs font-medium text-[var(--color-text-main)] hover:bg-[var(--color-primary-soft)] whitespace-nowrap shrink-0"
             >
               <Globe className="h-3.5 w-3.5 text-[var(--color-primary)]" />
               <span>{lang === 'ar' ? 'EN' : 'عربي'}</span>
@@ -603,14 +748,25 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab('appointments')}
-              className="hidden sm:inline-flex rounded-lg bg-[var(--color-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)] whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex min-h-[38px] items-center rounded-lg bg-[var(--color-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)] whitespace-nowrap shrink-0"
             >
               {t(lang, 'bookAppointment')}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title={t(lang, 'signOut')}
+              aria-label={t(lang, 'signOut')}
+              className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+              <span className="hidden lg:inline">{t(lang, 'signOut')}</span>
             </button>
           </div>
         </header>
 
-        <main className="flex-1 p-4 md:p-8 max-w-[1480px] w-full mx-auto">
+        <main className="flex-1 min-w-0 p-3 sm:p-5 md:p-6 lg:p-8 max-w-[1480px] w-full mx-auto">
           {loadError && (
             <div className="mb-6 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
               {loadError}
@@ -630,6 +786,45 @@ export default function App() {
                   </div>
                 }
               >
+              {notFoundRoute ? (
+                <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] p-12 text-center space-y-4">
+                  <div className="text-4xl font-mono font-bold text-[var(--color-primary)]">404</div>
+                  <h2 className="text-lg font-semibold text-[var(--color-text-main)]">
+                    {lang === 'ar' ? 'الصفحة المطلوبة غير موجودة' : 'Page Not Found'}
+                  </h2>
+                  <p className="text-xs text-[var(--color-text-muted)]">
+                    {lang === 'ar'
+                      ? 'المسار غير معروف أو لا يطابق أي قسم في النظام.'
+                      : 'The requested route does not match any section in the workspace.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('dashboard')}
+                    className="inline-flex rounded-lg bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+                  >
+                    {lang === 'ar' ? 'العودة إلى الرئيسية' : 'Back to Dashboard'}
+                  </button>
+                </div>
+              ) : !isCurrentTabAllowed ? (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-10 text-center space-y-4">
+                  <h2 className="text-base font-semibold text-rose-700 dark:text-rose-300">
+                    {lang === 'ar' ? 'غير مصرح لك بالوصول إلى هذا القسم' : 'Access Restricted'}
+                  </h2>
+                  <p className="text-xs text-[var(--color-text-muted)]">
+                    {lang === 'ar'
+                      ? 'دورك الوظيفي الحالي لا يملك صلاحية عرض هذه الصفحة أو البيانات المرتبطة بها.'
+                      : 'Your current role does not have permission to view this section or its data.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('dashboard')}
+                    className="inline-flex rounded-lg bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)]"
+                  >
+                    {lang === 'ar' ? 'العودة إلى لوحة التحكم' : 'Back to Dashboard'}
+                  </button>
+                </div>
+              ) : (
+              <>
               {activeTab === 'dashboard' && (
                 <DashboardView
                   lang={lang}
@@ -641,6 +836,8 @@ export default function App() {
                   cashAccounts={cashAccounts}
                   notificationJobs={notificationJobs}
                   summary={summary}
+                  canViewFinancials={canViewFinancials}
+                  canViewInventory={canViewInventory}
                   onNavigate={setActiveTab}
                 />
               )}
@@ -716,6 +913,7 @@ export default function App() {
                   inventoryValuation={inventoryValuation}
                   materialUsage={materialUsage}
                   totalInventoryValuationUSD={summary.totalInventoryValuationUSD ?? '0.00'}
+                  exchangeRates={exchangeRates.length > 0 ? exchangeRates : (bootstrap?.exchangeRates ?? [])}
                   onRefresh={fetchWorkspace}
                 />
               )}
@@ -730,7 +928,9 @@ export default function App() {
                   expenses={expenses}
                   cashAccounts={cashAccounts}
                   cashClosings={cashClosings}
-                  exchangeRates={exchangeRates}
+                  exchangeRates={exchangeRates.length > 0 ? exchangeRates : (bootstrap?.exchangeRates ?? [])}
+                  canManageFinance={canManageFinance}
+                  clinicCurrency={clinicCurrency}
                   onRefresh={fetchWorkspace}
                 />
               )}
@@ -750,10 +950,13 @@ export default function App() {
                   lang={lang}
                   summary={summary}
                   snapshots={snapshots}
+                  varianceBreakdown={varianceBreakdown}
                   auditLogs={auditLogs}
                   staff={bootstrap?.staff ?? []}
                   inventoryValuation={inventoryValuation}
                   materialUsage={materialUsage}
+                  patients={patients}
+                  executions={executions}
                   onRefresh={fetchWorkspace}
                 />
               )}
@@ -771,6 +974,8 @@ export default function App() {
                   onRefreshBootstrap={fetchWorkspace}
                   onToast={showToast}
                 />
+              )}
+              </>
               )}
               </Suspense>
             </ErrorBoundary>

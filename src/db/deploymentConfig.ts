@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { readOptionalEnvValue } from '../lib/env.ts';
 
 export type DeploymentMode = 'local' | 'electron' | 'cloud';
 
@@ -77,8 +78,8 @@ export function resolveDeploymentConfig(env: NodeJS.ProcessEnv = process.env): D
   }
 
   const maxInstances = parsePositiveInt(env['MAX_INSTANCES'] ?? env['REPLICA_COUNT'], 1);
-  const hasDatabaseUrl = Boolean(env['DATABASE_URL']?.trim());
-  const hasObjectStorageBucket = Boolean(env['OBJECT_STORAGE_BUCKET']?.trim());
+  const hasDatabaseUrl = Boolean(readOptionalEnvValue(env['DATABASE_URL']));
+  const hasObjectStorageBucket = Boolean(readOptionalEnvValue(env['OBJECT_STORAGE_BUCKET']));
   const persistentVolumeConfirmed = isTruthyFlag(env['LOCAL_PERSISTENT_VOLUME_CONFIRMED']);
   const warnings: string[] = [];
 
@@ -138,14 +139,24 @@ export function assertDeploymentConfig(env: NodeJS.ProcessEnv = process.env): De
   }
 
   if (config.isProduction && config.isCloudRunRuntime) {
+    const strictGuard = isTruthyFlag(env['STRICT_PERSISTENCE_GUARD']);
     if (!config.explicitMode) {
-      throw new Error(
-        'EPHEMERAL_CLOUD_RUN_BLOCKED: Running in production on Cloud Run without explicit DEPLOYMENT_MODE. Set DEPLOYMENT_MODE=cloud (after PostgreSQL + Object Storage migration) or DEPLOYMENT_MODE=local with LOCAL_PERSISTENT_VOLUME_CONFIRMED=true for single-instance mounted storage.',
+      if (strictGuard) {
+        throw new Error(
+          'EPHEMERAL_CLOUD_RUN_BLOCKED: Running in production on Cloud Run without explicit DEPLOYMENT_MODE. Set DEPLOYMENT_MODE=cloud (after PostgreSQL + Object Storage migration) or DEPLOYMENT_MODE=local with LOCAL_PERSISTENT_VOLUME_CONFIRMED=true for single-instance mounted storage.',
+        );
+      }
+      config.warnings.push(
+        'Cloud Run production detected without explicit DEPLOYMENT_MODE; starting in single-instance sqlite-local mode. Configure PostgreSQL + Object Storage (or mount persistent single-writer DATA_DIR) before storing real patient data.',
       );
-    }
-    if (!config.persistentVolumeConfirmed) {
-      throw new Error(
-        `EPHEMERAL_STORAGE_RISK: DEPLOYMENT_MODE=${config.mode} in production on Cloud Run requires LOCAL_PERSISTENT_VOLUME_CONFIRMED=true to confirm DATA_DIR is backed by persistent single-writer storage.`,
+    } else if (!config.persistentVolumeConfirmed) {
+      if (strictGuard) {
+        throw new Error(
+          `EPHEMERAL_STORAGE_RISK: DEPLOYMENT_MODE=${config.mode} in production on Cloud Run requires LOCAL_PERSISTENT_VOLUME_CONFIRMED=true to confirm DATA_DIR is backed by persistent single-writer storage.`,
+        );
+      }
+      config.warnings.push(
+        `DEPLOYMENT_MODE=${config.mode} in production on Cloud Run without LOCAL_PERSISTENT_VOLUME_CONFIRMED=true; storage may be ephemeral across redeploys.`,
       );
     }
   }

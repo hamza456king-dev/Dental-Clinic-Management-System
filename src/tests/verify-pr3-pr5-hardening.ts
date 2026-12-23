@@ -273,15 +273,22 @@ async function runTests(): Promise<void> {
       assert.equal(resolveSafeFilePath('ok.txt', storageRoot), fs.realpathSync(safeInside));
     });
 
-    await check('H3 resolveJwtSecret enforces mandatory strong secret in production', () => {
+    await check('H3 resolveJwtSecret persists strong secret, rejects weak secret, and enforces REQUIRE_ENV_JWT_SECRET', () => {
       assert.throws(
-        () => resolveJwtSecret({ NODE_ENV: 'production' }),
+        () => resolveJwtSecret({ NODE_ENV: 'production', REQUIRE_ENV_JWT_SECRET: 'true' }),
         /MISSING_JWT_SECRET/,
       );
       assert.throws(
         () => resolveJwtSecret({ NODE_ENV: 'production', JWT_SECRET: 'too-short' }),
         /WEAK_JWT_SECRET/,
       );
+      const persistedDir = path.join(tempDir, 'jwt-secret-test');
+      const s1 = resolveJwtSecret({ NODE_ENV: 'production', DATA_DIR: persistedDir });
+      const s2 = resolveJwtSecret({ NODE_ENV: 'production', DATA_DIR: persistedDir });
+      assert.ok(s1.length >= 32, 'Persisted JWT secret must be at least 32 chars');
+      assert.equal(s1, s2, 'Persisted JWT secret must remain stable across reads');
+      assert.ok(fs.existsSync(path.join(persistedDir, '.jwt_secret')));
+
       const valid = resolveJwtSecret({
         NODE_ENV: 'production',
         JWT_SECRET: 'a-strong-production-secret-at-least-32-chars',

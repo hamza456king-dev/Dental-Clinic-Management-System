@@ -226,7 +226,7 @@ function buildDeterministicDemoState(sessionId: string): DemoSandboxState {
       unitCostOriginal: '8.000000',
       currencyCode: 'USD',
       unitCostReporting: '8.000000',
-      status: 'active',
+      status: 'expired',
     },
     {
       id: 'demo-lot-comp-1',
@@ -509,7 +509,7 @@ function buildDeterministicDemoState(sessionId: string): DemoSandboxState {
             paidAmount: paidAmt,
             balanceDue: balance,
             reportingTotal: priceUsd,
-            status: paidFull ? 'paid' : 'partial',
+            status: paidFull ? 'paid' : 'partially_paid',
             issuedAt: isoDate,
             lines: [
               {
@@ -628,12 +628,17 @@ function buildDeterministicDemoState(sessionId: string): DemoSandboxState {
   });
 
   auditLogs.push({
-    id: 'demo-aud-1',
+    id: 'demo-aud-0001',
+    chainSeq: 1,
     actorEmail: 'admin.demo@sandbox.local',
+    actorName: staff[0].fullName,
+    actorNameAr: staff[0].fullNameAr,
+    actorRole: staff[0].role,
+    isDemo: true,
     action: 'DEMO_SANDBOX_INITIALIZED',
     entityType: 'clinic',
     entityId: clinicId,
-    reason: 'بيئة تجربة معزولة (DEMO MODE) ببيانات اصطناعية غير حقيقية',
+    reason: 'بيئة تجربة معزولة (وضع تجريبي) ببيانات اصطناعية غير حقيقية',
     createdAt: new Date().toISOString(),
   });
 
@@ -707,18 +712,30 @@ export function destroyDemoSession(sessionId: string): void {
 }
 
 export function computeDemoReportSummary(state: DemoSandboxState) {
-  const approved = state.executions.filter((e) => e.status === 'approved' || e.status === 'invoiced');
-  const totalProductionUSD = sumDec(approved.map((e) => e.reportingPrice), 2);
-  const totalActualCostUSD = sumDec(approved.map((e) => e.costSnapshot?.totalActualCost ?? '0'), 2);
+  const invoicedExecs = state.executions.filter((e) => e.status === 'invoiced');
+  const approvedUnbilled = state.executions.filter((e) => e.status === 'approved');
+  const totalProductionUSD = sumDec(state.invoices.map((inv) => inv.reportingTotal), 2);
+  const unbilledApprovedUSD = sumDec(approvedUnbilled.map((e) => e.reportingPrice), 2);
+  const totalActualCostUSD = sumDec(invoicedExecs.map((e) => e.costSnapshot?.totalActualCost ?? '0'), 2);
   const totalCollectionsUSD = sumDec(state.payments.map((p) => p.reportingAmount), 2);
   const totalExpensesUSD = sumDec(state.expenses.map((x) => x.reportingAmount), 2);
-  const totalReceivablesUSD = sumDec(
-    state.invoices
-      .filter((inv) => cmpDec(inv.balanceDue, '0') > 0)
-      .map((inv) => (inv.currencyCode === 'USD' ? inv.balanceDue : mulDec(inv.balanceDue, '0.000074', 4))),
+  // Exact accounting identity: Billed Production - Collections = Receivables
+  const totalReceivablesUSD = subDec(totalProductionUSD, totalCollectionsUSD, 2);
+  const totalProfitUSD = subDec(totalProductionUSD, totalActualCostUSD, 2);
+
+  // Sync cash boxes strictly from payments so sum(cashBoxes in USD) === totalCollectionsUSD
+  const usdPaid = sumDec(
+    state.payments.filter((p) => p.currencyCode === 'USD').map((p) => p.amount),
     2,
   );
-  const totalProfitUSD = subDec(totalProductionUSD, totalActualCostUSD, 2);
+  const sypPaid = sumDec(
+    state.payments.filter((p) => p.currencyCode === 'SYP').map((p) => p.amount),
+    0,
+  );
+  const usdAcc = state.cashAccounts.find((c) => c.currencyCode === 'USD');
+  const sypAcc = state.cashAccounts.find((c) => c.currencyCode === 'SYP');
+  if (usdAcc) usdAcc.currentBalance = usdPaid;
+  if (sypAcc) sypAcc.currentBalance = sypPaid;
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const totalInventoryValuationUSD = sumDec(
@@ -730,6 +747,7 @@ export function computeDemoReportSummary(state: DemoSandboxState) {
 
   return {
     totalProductionUSD,
+    unbilledApprovedUSD,
     totalCollectionsUSD,
     totalReceivablesUSD,
     totalExpensesUSD,
@@ -889,7 +907,6 @@ export function computeDemoArchivePayload(state: DemoSandboxState, filters: Omit
   const casesRows = filtered
     .slice()
     .sort((a, b) => (b.approvedAt ?? '').localeCompare(a.approvedAt ?? ''))
-    .slice(0, 100)
     .map((e) => {
       const tpl = tplMap.get(e.templateId)!;
       const pat = patMap.get(e.patientId)!;
@@ -921,7 +938,7 @@ export function computeDemoArchivePayload(state: DemoSandboxState, filters: Omit
       };
     });
 
-  const tz = filters.timezone || 'Asia/Damascus';
+  const tz = filters.timezone || 'Asia/Kuwait';
   return {
     summary: {
       timezone: tz,
@@ -986,7 +1003,7 @@ export function computeDemoArchivePayload(state: DemoSandboxState, filters: Omit
     treatments,
     cases: {
       rows: casesRows,
-      pagination: { page: 1, pageSize: 100, total: filtered.length, totalPages: Math.max(1, Math.ceil(filtered.length / 100)) },
+      pagination: { page: 1, pageSize: Math.max(casesRows.length, 100), total: filtered.length, totalPages: 1 },
     },
   };
 }

@@ -9,8 +9,9 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import { formatDecimalString } from '../lib/decimal.ts';
+import { addDec, cmpDec, divDec, formatDecimalString, formatFxRateDisplay, mulDec, roundCurrency } from '../lib/decimal.ts';
 import type {
+  ExchangeRate,
   InventoryValuationRow,
   Lang,
   Material,
@@ -21,6 +22,8 @@ import type {
   Supplier,
 } from '../types/clinic.ts';
 import { formatMoney, t } from '../i18n/translations.ts';
+import { formatStatusLabel, localizeApiError } from '../i18n/statusLabels.ts';
+import { getLocalTodayDateStr } from '../lib/validation.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
 interface InventoryPurchasingViewProps {
@@ -33,6 +36,7 @@ interface InventoryPurchasingViewProps {
   inventoryValuation: InventoryValuationRow[];
   materialUsage: MaterialUsageRow[];
   totalInventoryValuationUSD: string;
+  exchangeRates?: ExchangeRate[];
   onRefresh: () => Promise<void>;
 }
 
@@ -46,6 +50,7 @@ export function InventoryPurchasingView({
   inventoryValuation,
   materialUsage,
   totalInventoryValuationUSD,
+  exchangeRates = [],
   onRefresh,
 }: InventoryPurchasingViewProps) {
   const [subTab, setSubTab] = useState<'lots' | 'purchasing' | 'movements'>('lots');
@@ -94,7 +99,55 @@ export function InventoryPurchasingView({
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const activeUsdSypRate =
+    exchangeRates.find((r) => r.fromCurrency === 'USD' && r.toCurrency === 'SYP' && r.isActive)?.rate ?? null;
+
+  let poPreview: {
+    totalUnits: string;
+    subtotalOriginal: string;
+    extraOriginal: string;
+    totalOriginal: string;
+    totalUsd: string;
+    unitUsd: string;
+    unitUsdExactMatch: boolean;
+  } | null = null;
+  if (quantityPacks.trim() && baseUnitsPerPack.trim() && unitPricePerPack.trim()) {
+    try {
+      const q = quantityPacks.trim();
+      const b = baseUnitsPerPack.trim();
+      const p = unitPricePerPack.trim();
+      const extra = shippingAndTax.trim() || '0';
+      if (cmpDec(q, '0') > 0 && cmpDec(b, '0') > 0 && cmpDec(p, '0') >= 0 && cmpDec(extra, '0') >= 0) {
+        const totalUnits = mulDec(q, b, 2);
+        const subtotalOriginal = roundCurrency(mulDec(q, p, 4), currencyCode);
+        const extraOriginal = roundCurrency(extra, currencyCode);
+        const totalOriginal = roundCurrency(addDec(subtotalOriginal, extraOriginal, 4), currencyCode);
+        let totalUsd = totalOriginal;
+        if (currencyCode === 'SYP' && activeUsdSypRate && cmpDec(activeUsdSypRate, '0') > 0) {
+          totalUsd = roundCurrency(divDec(totalOriginal, activeUsdSypRate, 4), 'USD');
+        }
+        const rawUnitUsd = divDec(totalUsd, totalUnits, 4);
+        const unitUsd = roundCurrency(rawUnitUsd, 'USD');
+        const unitUsdExactMatch = cmpDec(mulDec(unitUsd, totalUnits, 2), totalUsd) === 0;
+        poPreview = {
+          totalUnits,
+          subtotalOriginal,
+          extraOriginal,
+          totalOriginal,
+          totalUsd,
+          unitUsd,
+          unitUsdExactMatch,
+        };
+      }
+    } catch {
+      poPreview = null;
+    }
+  }
+
+  const todayStr = getLocalTodayDateStr();
+  const expiredLotsList = lots.filter(
+    (l) => l.status === 'expired' || (l.expiryDate < todayStr && Number(l.remainingBaseQty) > 0),
+  );
 
   const effectiveSupplierId =
     supplierId && suppliers.some((s) => s.id === supplierId) ? supplierId : (suppliers[0]?.id ?? '');
@@ -124,7 +177,7 @@ export function InventoryPurchasingView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setMsg({ type: 'err', text: data.error || 'Failed to create material' });
+        setMsg({ type: 'err', text: localizeApiError(data.error || 'Failed to create material', lang) });
       } else {
         setMatSku('');
         setMatNameAr('');
@@ -159,7 +212,7 @@ export function InventoryPurchasingView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setMsg({ type: 'err', text: data.error || 'Failed to create supplier' });
+        setMsg({ type: 'err', text: localizeApiError(data.error || 'Failed to create supplier', lang) });
       } else {
         setSupNameAr('');
         setSupNameEn('');
@@ -217,7 +270,7 @@ export function InventoryPurchasingView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setMsg({ type: 'err', text: data.error || 'Failed to create purchase invoice' });
+        setMsg({ type: 'err', text: localizeApiError(data.error || 'Failed to create purchase invoice', lang) });
       } else {
         setMsg({
           type: 'ok',
@@ -252,7 +305,7 @@ export function InventoryPurchasingView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setMsg({ type: 'err', text: data.error || 'Failed to approve receipt' });
+        setMsg({ type: 'err', text: localizeApiError(data.error || 'Failed to approve receipt', lang) });
       } else {
         setMsg({
           type: 'ok',
@@ -282,7 +335,7 @@ export function InventoryPurchasingView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setMsg({ type: 'err', text: data.error || 'Partial return failed' });
+        setMsg({ type: 'err', text: localizeApiError(data.error || 'Partial return failed', lang) });
       } else {
         setReturnQty('');
         setReturnReason('');
@@ -314,7 +367,7 @@ export function InventoryPurchasingView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setMsg({ type: 'err', text: data.error || 'Adjustment failed' });
+        setMsg({ type: 'err', text: localizeApiError(data.error || 'Adjustment failed', lang) });
       } else {
         setAdjQty('');
         setAdjReason('');
@@ -337,12 +390,12 @@ export function InventoryPurchasingView({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-white border border-[#DCEAF3] rounded-lg">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="w-full sm:w-auto max-w-full overflow-x-auto flex items-center gap-1 p-1 bg-white border border-[#DCEAF3] rounded-lg">
           <button
             type="button"
             onClick={() => setSubTab('lots')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+            className={`min-h-[44px] sm:min-h-[36px] shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
               subTab === 'lots' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
             }`}
           >
@@ -351,7 +404,7 @@ export function InventoryPurchasingView({
           <button
             type="button"
             onClick={() => setSubTab('purchasing')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+            className={`min-h-[44px] sm:min-h-[36px] shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
               subTab === 'purchasing' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
             }`}
           >
@@ -360,7 +413,7 @@ export function InventoryPurchasingView({
           <button
             type="button"
             onClick={() => setSubTab('movements')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+            className={`min-h-[44px] sm:min-h-[36px] shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
               subTab === 'movements' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
             }`}
           >
@@ -372,7 +425,7 @@ export function InventoryPurchasingView({
           <button
             type="button"
             onClick={() => setShowNewMaterial((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
+            className="min-h-[44px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
           >
             <Plus className="h-3.5 w-3.5 text-[#1686D9]" />
             <span>{lang === 'ar' ? 'إضافة مادة' : 'New Material'}</span>
@@ -380,13 +433,34 @@ export function InventoryPurchasingView({
           <button
             type="button"
             onClick={() => setShowNewSupplier((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
+            className="min-h-[44px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
           >
             <UserPlus className="h-3.5 w-3.5 text-[#1686D9]" />
             <span>{lang === 'ar' ? 'إضافة مورد' : 'New Supplier'}</span>
           </button>
         </div>
       </div>
+
+      {expiredLotsList.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/70 px-4 py-3 text-xs text-red-900 dark:text-red-200"
+        >
+          <ShieldAlert className="h-5 w-5 shrink-0 text-red-600 dark:text-red-400 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-bold text-red-800 dark:text-red-300">
+              {lang === 'ar'
+                ? `تنبيه حرج: يوجد ${expiredLotsList.length} دفعة منتهية الصلاحية`
+                : `Critical Alert: ${expiredLotsList.length} Expired Inventory Lot(s)`}
+            </div>
+            <p className="text-red-800/90 dark:text-red-300/90">
+              {lang === 'ar'
+                ? 'تم استبعاد الدفعات المنتهية تلقائياً من الكمية المتاحة والتقييم المالي ومن خوارزمية الصرف (FEFO). يمنع النظام السحب منها حتى عند التجاوز اليدوي.'
+                : 'Expired lots are automatically excluded from available quantity, inventory valuation, and FEFO consumption. Deductions are blocked even on manual override.'}
+            </p>
+          </div>
+        </div>
+      )}
 
       {msg && (
         <div
@@ -544,7 +618,7 @@ export function InventoryPurchasingView({
           </div>
 
           <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#DCEAF3]">
+            <div className="px-4 sm:px-6 py-4 border-b border-[#DCEAF3]">
               <h2 className="text-base font-semibold text-[#142D4E]">
                 {lang === 'ar' ? 'أرصدة المواد الصالحة والتقييم المالي' : 'Valid Stock Balances & Financial Valuation'}
               </h2>
@@ -556,60 +630,105 @@ export function InventoryPurchasingView({
                   : 'No materials registered yet. Click "New Material" to add your first stock item.'}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
-                    <tr>
-                      <th className="py-3 px-4 text-start font-medium">SKU</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الوحدة الأساسية' : 'Base Unit'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الرصيد الصالح' : 'Valid Qty'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'حد التنبيه' : 'Min Level'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{t(lang, 'inventoryValuation')}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#DCEAF3]">
-                    {materials.map((m) => {
-                      const valRow = inventoryValuation.find((v) => v.materialId === m.id);
-                      return (
-                        <tr key={m.id} className="hover:bg-[#F1F8FC]/60">
-                          <td className="py-3 px-4 font-mono text-xs text-[#52677D]">{m.sku}</td>
-                          <td className="py-3 px-4 font-medium text-[#142D4E]">{lang === 'ar' ? m.nameAr : m.name}</td>
-                          <td className="py-3 px-4 font-mono text-xs text-[#52677D]">{m.baseUnitCode}</td>
-                          <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#142D4E]">
-                            {formatDecimalString(m.availableValidQty, 2)}
-                          </td>
-                          <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D]">
-                            {formatDecimalString(m.minStockLevel, 2)}
-                          </td>
-                          <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9]">
-                            {formatMoney(valRow?.valuationUSD ?? '0.00', 'USD')}
-                          </td>
-                          <td className="py-3 px-4">
-                            {m.isLowStock ? (
-                              <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700">
-                                <AlertCircle className="h-3.5 w-3.5" />
-                                {t(lang, 'lowStock')}
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                                {lang === 'ar' ? 'متوفر' : 'Nominal'}
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <>
+                {/* Mobile Stacked Cards (<768px) */}
+                <div className="md:hidden divide-y divide-[#DCEAF3]">
+                  {materials.map((m) => {
+                    const valRow = inventoryValuation.find((v) => v.materialId === m.id);
+                    return (
+                      <div key={m.id} className="p-4 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-[#142D4E]">{lang === 'ar' ? m.nameAr : m.name}</div>
+                            <div className="text-xs font-mono text-[#52677D] mt-0.5">{m.sku} · {m.baseUnitCode}</div>
+                          </div>
+                          {m.isLowStock ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-amber-700">
+                              <AlertCircle className="h-3.5 w-3.5" />
+                              {t(lang, 'lowStock')}
+                            </span>
+                          ) : (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-emerald-700">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              {lang === 'ar' ? 'متوفر' : 'Nominal'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 rounded-lg bg-[#F1F8FC] p-2.5 text-xs">
+                          <div>
+                            <div className="text-[#52677D]">{lang === 'ar' ? 'الصالح' : 'Valid'}</div>
+                            <div className="font-mono font-semibold text-[#142D4E] tabular-nums">{formatDecimalString(m.availableValidQty, 2)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[#52677D]">{lang === 'ar' ? 'الأدنى' : 'Min'}</div>
+                            <div className="font-mono text-[#52677D] tabular-nums">{formatDecimalString(m.minStockLevel, 2)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[#52677D]">{lang === 'ar' ? 'القيمة' : 'Value'}</div>
+                            <div className="font-mono font-semibold text-[#1686D9] tabular-nums">{formatMoney(valRow?.valuationUSD ?? '0.00', 'USD')}</div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop/Tablet Table (>=768px) */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full min-w-[660px] text-sm">
+                    <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                      <tr>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">SKU</th>
+                        <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'الوحدة الأساسية' : 'Base Unit'}</th>
+                        <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'الرصيد الصالح' : 'Valid Qty'}</th>
+                        <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'حد التنبيه' : 'Min Level'}</th>
+                        <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{t(lang, 'inventoryValuation')}</th>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#DCEAF3]">
+                      {materials.map((m) => {
+                        const valRow = inventoryValuation.find((v) => v.materialId === m.id);
+                        return (
+                          <tr key={m.id} className="hover:bg-[#F1F8FC]/60">
+                            <td className="py-3 px-4 font-mono text-xs text-[#52677D] whitespace-nowrap">{m.sku}</td>
+                            <td className="py-3 px-4 font-medium text-[#142D4E] min-w-[150px]">{lang === 'ar' ? m.nameAr : m.name}</td>
+                            <td className="py-3 px-4 font-mono text-xs text-[#52677D] whitespace-nowrap">{m.baseUnitCode}</td>
+                            <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#142D4E] whitespace-nowrap">
+                              {formatDecimalString(m.availableValidQty, 2)}
+                            </td>
+                            <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D] whitespace-nowrap">
+                              {formatDecimalString(m.minStockLevel, 2)}
+                            </td>
+                            <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9] whitespace-nowrap">
+                              {formatMoney(valRow?.valuationUSD ?? '0.00', 'USD')}
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {m.isLowStock ? (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700">
+                                  <AlertCircle className="h-3.5 w-3.5" />
+                                  {t(lang, 'lowStock')}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  {lang === 'ar' ? 'متوفر' : 'Nominal'}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
 
           <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#DCEAF3]">
+            <div className="px-4 sm:px-6 py-4 border-b border-[#DCEAF3]">
               <h2 className="text-base font-semibold text-[#142D4E]">
                 {lang === 'ar'
                   ? 'الدفعات النشطة مرتبة حسب FEFO وتتبع الموردين'
@@ -623,73 +742,154 @@ export function InventoryPurchasingView({
                   : 'No inventory lots received yet. Lots are generated upon goods receipt approval.'}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
-                    <tr>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'رقم الدفعة' : 'Lot #'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المورد / الشراء' : 'Supplier / Purchase'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'معامل التحويل' : 'Conversion'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'تاريخ الانتهاء' : 'Expiry'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'المتبقي / الأولي' : 'Remaining / Init'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'تكلفة الوحدة (USD)' : 'Unit Cost (USD)'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#DCEAF3]">
-                    {lots.map((l) => {
-                      const isExpired = l.expiryDate < todayStr;
-                      return (
-                        <tr key={l.id} className="hover:bg-[#F1F8FC]/60">
-                          <td className="py-3 px-4 font-mono text-xs font-semibold text-[#142D4E]">{l.lotNumber}</td>
-                          <td className="py-3 px-4 text-[#142D4E]">{getMaterialName(l.materialId)}</td>
-                          <td className="py-3 px-4 text-xs text-[#52677D]">
-                            <div>{l.supplierId ? getSupplierName(l.supplierId) : '—'}</div>
-                            {l.purchaseDate && <div className="font-mono text-[11px]">{l.purchaseDate}</div>}
-                          </td>
-                          <td className="py-3 px-4 text-xs text-[#52677D] font-mono">
-                            {l.purchaseUnit ? `${l.purchaseUnit} × ${formatDecimalString(l.conversionFactor ?? '1', 2)}` : '—'}
-                          </td>
-                          <td className="py-3 px-4 font-mono tabular-nums text-xs text-[#142D4E]">{l.expiryDate}</td>
-                          <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">
-                            {formatDecimalString(l.remainingBaseQty, 2)} / {formatDecimalString(l.initialBaseQty, 2)}
-                          </td>
-                          <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">
-                            ${formatDecimalString(l.unitCostReporting, 4)}
-                          </td>
-                          <td className="py-3 px-4">
-                            {isExpired ? (
-                              <span className="inline-flex items-center gap-1 text-xs font-medium text-red-700">
-                                <ShieldAlert className="h-3.5 w-3.5" />
-                                {t(lang, 'expired')}
+              <>
+                {/* Mobile Stacked Cards (<768px) */}
+                <div className="md:hidden divide-y divide-[#DCEAF3]">
+                  {lots.map((l) => {
+                    const isExpired = l.expiryDate < todayStr;
+                    return (
+                      <div key={l.id} className="p-4 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-[#142D4E]">{getMaterialName(l.materialId)}</div>
+                            <div className="font-mono text-xs text-[#52677D] mt-0.5">{l.lotNumber}</div>
+                          </div>
+                          {isExpired ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-red-700">
+                              <ShieldAlert className="h-3.5 w-3.5" />
+                              {t(lang, 'expired')}
+                            </span>
+                          ) : (
+                            <span className="text-xs shrink-0 font-medium text-[#52677D]">{formatStatusLabel(l.status, lang)}</span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 rounded-lg bg-[#F1F8FC] p-2.5 text-xs">
+                          <div>
+                            <div className="text-[#52677D]">{lang === 'ar' ? 'تاريخ الانتهاء' : 'Expiry'}</div>
+                            <div className="font-mono tabular-nums font-medium text-[#142D4E]">{l.expiryDate}</div>
+                          </div>
+                          <div>
+                            <div className="text-[#52677D]">{lang === 'ar' ? 'المتبقي / الأولي' : 'Rem / Init'}</div>
+                            <div className="font-mono tabular-nums font-semibold text-[#142D4E]">
+                              {formatDecimalString(l.remainingBaseQty, 2)} / {formatDecimalString(l.initialBaseQty, 2)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[#52677D]">{lang === 'ar' ? 'التكلفة/وحدة' : 'Unit Cost'}</div>
+                            <div className="font-mono tabular-nums text-[#142D4E]">
+                              {formatMoney(l.unitCostReporting, 'USD')}
+                              <span className="text-[11px] text-[#52677D] ms-1">
+                                ({lang === 'ar' ? 'الإجمالي:' : 'Total:'} {formatMoney(mulDec(l.remainingBaseQty, l.unitCostReporting, 2), 'USD')})
                               </span>
-                            ) : (
-                              <span className="text-xs font-mono text-[#52677D]">{l.status}</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[#52677D]">{lang === 'ar' ? 'المورد' : 'Supplier'}</div>
+                            <div className="text-[#142D4E] truncate">{l.supplierId ? getSupplierName(l.supplierId) : '—'}</div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop/Tablet Table (>=768px) */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full min-w-[780px] text-sm">
+                    <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                      <tr>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'رقم الدفعة' : 'Lot #'}</th>
+                        <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
+                        <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المورد / الشراء' : 'Supplier / Purchase'}</th>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'معامل التحويل' : 'Conversion'}</th>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'تاريخ الانتهاء' : 'Expiry'}</th>
+                        <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'المتبقي / الأولي' : 'Remaining / Init'}</th>
+                        <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'تكلفة الوحدة (USD)' : 'Unit Cost (USD)'}</th>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#DCEAF3]">
+                      {lots.map((l) => {
+                        const isExpired = l.expiryDate < todayStr;
+                        const lotTotalUsd = mulDec(l.remainingBaseQty, l.unitCostReporting, 2);
+                        const roundedUnitTimesInit = mulDec(roundCurrency(l.unitCostReporting, 'USD'), l.initialBaseQty, 2);
+                        const exactInitUsd = mulDec(l.unitCostReporting, l.initialBaseQty, 2);
+                        const unitHasSubCent = cmpDec(roundedUnitTimesInit, exactInitUsd) !== 0;
+                        return (
+                          <tr key={l.id} className="hover:bg-[#F1F8FC]/60">
+                            <td className="py-3 px-4 font-mono text-xs font-semibold text-[#142D4E] whitespace-nowrap">{l.lotNumber}</td>
+                            <td className="py-3 px-4 text-[#142D4E] min-w-[140px]">{getMaterialName(l.materialId)}</td>
+                            <td className="py-3 px-4 text-xs text-[#52677D] min-w-[120px]">
+                              <div>{l.supplierId ? getSupplierName(l.supplierId) : '—'}</div>
+                              {l.purchaseDate && <div className="font-mono text-[11px]">{l.purchaseDate}</div>}
+                            </td>
+                            <td className="py-3 px-4 text-xs text-[#52677D] font-mono whitespace-nowrap">
+                              {l.purchaseUnit ? `${l.purchaseUnit} × ${formatDecimalString(l.conversionFactor ?? '1', 2)}` : '—'}
+                            </td>
+                            <td className="py-3 px-4 font-mono tabular-nums text-xs text-[#142D4E] whitespace-nowrap">{l.expiryDate}</td>
+                            <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E] whitespace-nowrap">
+                              {formatDecimalString(l.remainingBaseQty, 2)} / {formatDecimalString(l.initialBaseQty, 2)}
+                            </td>
+                            <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E] whitespace-nowrap">
+                              <div>
+                                {unitHasSubCent
+                                  ? `$${divDec(exactInitUsd, l.initialBaseQty, 4)}`
+                                  : formatMoney(l.unitCostReporting, 'USD')}
+                              </div>
+                              <div className="text-[11px] text-[#52677D]">
+                                {lang === 'ar' ? 'الإجمالي:' : 'Total:'} {formatMoney(lotTotalUsd, 'USD')}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              {isExpired ? (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-red-700">
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                  {t(lang, 'expired')}
+                                </span>
+                              ) : (
+                                <span className="text-xs font-medium text-[#52677D]">{formatStatusLabel(l.status, lang)}</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
 
           {materialUsage.length > 0 && (
             <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
-              <div className="px-6 py-4 border-b border-[#DCEAF3]">
+              <div className="px-4 sm:px-6 py-4 border-b border-[#DCEAF3]">
                 <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'usageByApprovedProcedures')}</h2>
               </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
+              <div className="md:hidden divide-y divide-[#DCEAF3]">
+                {materialUsage.map((row) => (
+                  <div key={row.materialId} className="p-4 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="font-medium text-sm text-[#142D4E]">
+                        {lang === 'ar' ? row.nameAr : row.name} ({row.baseUnitCode})
+                      </div>
+                      <div className="text-xs text-[#52677D] mt-0.5 font-mono">
+                        {row.executionCount} {lang === 'ar' ? 'إجراء' : 'exec.'} · {formatDecimalString(row.totalQuantityBase, 2)} {row.baseUnitCode}
+                      </div>
+                    </div>
+                    <div className="font-mono tabular-nums text-sm font-semibold text-[#1686D9] shrink-0">
+                      {formatMoney(row.totalCostUSD, 'USD')}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full min-w-[560px] text-sm">
                   <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
                     <tr>
                       <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'عدد الإجراءات' : 'Executions'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الكمية المستهلكة' : 'Consumed Qty'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'إجمالي التكلفة (USD)' : 'Total Cost (USD)'}</th>
+                      <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'عدد الإجراءات' : 'Executions'}</th>
+                      <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'الكمية المستهلكة' : 'Consumed Qty'}</th>
+                      <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'إجمالي التكلفة (USD)' : 'Total Cost (USD)'}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#DCEAF3]">
@@ -698,11 +898,11 @@ export function InventoryPurchasingView({
                         <td className="py-3 px-4 font-medium text-[#142D4E]">
                           {lang === 'ar' ? row.nameAr : row.name} ({row.baseUnitCode})
                         </td>
-                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D]">{row.executionCount}</td>
-                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">
+                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D] whitespace-nowrap">{row.executionCount}</td>
+                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E] whitespace-nowrap">
                           {formatDecimalString(row.totalQuantityBase, 2)} {row.baseUnitCode}
                         </td>
-                        <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9]">
+                        <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9] whitespace-nowrap">
                           {formatMoney(row.totalCostUSD, 'USD')}
                         </td>
                       </tr>
@@ -733,10 +933,10 @@ export function InventoryPurchasingView({
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-3">
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'المورد' : 'Supplier'}</label>
-                <select value={effectiveSupplierId} onChange={(e) => setSupplierId(e.target.value)} className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs">
+                <select value={effectiveSupplierId} onChange={(e) => setSupplierId(e.target.value)} className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs">
                   {suppliers.length === 0 ? (
                     <option value="">{lang === 'ar' ? 'لا يوجد موردون' : 'No suppliers'}</option>
                   ) : (
@@ -746,7 +946,7 @@ export function InventoryPurchasingView({
                   )}
                 </select>
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'رقم الفاتورة' : 'Invoice #'}</label>
                 <input
                   type="text"
@@ -754,14 +954,14 @@ export function InventoryPurchasingView({
                   value={invoiceNumber}
                   onChange={(e) => setInvoiceNumber(e.target.value)}
                   placeholder="PI-001"
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
                 />
               </div>
             </div>
 
-            <div>
+            <div className="min-w-0">
               <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'المادة' : 'Material'}</label>
-              <select value={effectiveMaterialId} onChange={(e) => setMaterialId(e.target.value)} className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs">
+              <select value={effectiveMaterialId} onChange={(e) => setMaterialId(e.target.value)} className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs">
                 {materials.length === 0 ? (
                   <option value="">{lang === 'ar' ? 'لا توجد مواد' : 'No materials'}</option>
                 ) : (
@@ -772,8 +972,8 @@ export function InventoryPurchasingView({
               </select>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
-              <div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-3 gap-2">
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'عدد العبوات' : 'Packs'}</label>
                 <input
                   type="text"
@@ -781,10 +981,10 @@ export function InventoryPurchasingView({
                   value={quantityPacks}
                   onChange={(e) => setQuantityPacks(e.target.value)}
                   placeholder="0"
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'وحدات/عبوة' : 'Units/Pack'}</label>
                 <input
                   type="text"
@@ -792,10 +992,10 @@ export function InventoryPurchasingView({
                   value={baseUnitsPerPack}
                   onChange={(e) => setBaseUnitsPerPack(e.target.value)}
                   placeholder="0"
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'سعر العبوة' : 'Pack Price'}</label>
                 <input
                   type="text"
@@ -803,43 +1003,43 @@ export function InventoryPurchasingView({
                   value={unitPricePerPack}
                   onChange={(e) => setUnitPricePerPack(e.target.value)}
                   placeholder="0.00"
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
-              <div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-3 gap-2">
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'العملة' : 'Currency'}</label>
-                <select value={currencyCode} onChange={(e) => setCurrencyCode(e.target.value as 'USD' | 'SYP')} className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono">
+                <select value={currencyCode} onChange={(e) => setCurrencyCode(e.target.value as 'USD' | 'SYP')} className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono">
                   <option value="USD">USD</option>
                   <option value="SYP">SYP</option>
                 </select>
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'شحن/ضرائب' : 'Extra Cost'}</label>
                 <input
                   type="text"
                   value={shippingAndTax}
                   onChange={(e) => setShippingAndTax(e.target.value)}
                   placeholder="0.00"
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'وصف العبوة' : 'Pack Label'}</label>
                 <input
                   type="text"
                   value={packDescription}
                   onChange={(e) => setPackDescription(e.target.value)}
                   placeholder={lang === 'ar' ? 'علبة / سرنج' : 'Box / Syringe'}
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'رقم الدفعة Lot' : 'Lot #'}</label>
                 <input
                   type="text"
@@ -847,20 +1047,47 @@ export function InventoryPurchasingView({
                   value={lotNumber}
                   onChange={(e) => setLotNumber(e.target.value)}
                   placeholder="LOT-001"
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="block text-xs font-medium text-[#52677D] mb-1">{lang === 'ar' ? 'تاريخ الانتهاء' : 'Expiry Date'}</label>
                 <input
                   type="date"
                   required
                   value={expiryDate}
                   onChange={(e) => setExpiryDate(e.target.value)}
-                  className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+                  className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
                 />
               </div>
             </div>
+
+            {poPreview && (
+              <div className="rounded-lg border border-[#BFE3F8] bg-[#F1F8FC] p-3 text-xs space-y-1 font-mono tabular-nums">
+                <div className="flex items-center justify-between text-[#142D4E]">
+                  <span>{lang === 'ar' ? 'الإجمالي الأصلي:' : 'Original Total:'}</span>
+                  <span className="font-semibold">{formatMoney(poPreview.totalOriginal, currencyCode)}</span>
+                </div>
+                {currencyCode === 'SYP' && activeUsdSypRate && (
+                  <div className="flex items-center justify-between text-[#52677D]">
+                    <span>{lang === 'ar' ? 'سعر الصرف المطبق:' : 'Applied FX Rate:'}</span>
+                    <span>1 USD = {formatFxRateDisplay(activeUsdSypRate)} SYP</span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between text-[#1686D9] font-semibold">
+                  <span>{lang === 'ar' ? 'المعادل بالدولار:' : 'USD Equivalent:'}</span>
+                  <span>{formatMoney(poPreview.totalUsd, 'USD')}</span>
+                </div>
+                <div className="flex items-center justify-between text-[#52677D] text-[11px]">
+                  <span>{lang === 'ar' ? 'متوسط تكلفة الوحدة:' : 'Unit Cost Basis:'}</span>
+                  <span>
+                    {poPreview.unitUsdExactMatch
+                      ? `${formatMoney(poPreview.unitUsd, 'USD')} × ${poPreview.totalUnits} = ${formatMoney(poPreview.totalUsd, 'USD')}`
+                      : `${formatMoney(poPreview.totalUsd, 'USD')} ÷ ${poPreview.totalUnits} ≈ $${divDec(poPreview.totalUsd, poPreview.totalUnits, 4)}`}
+                  </span>
+                </div>
+              </div>
+            )}
 
             <button
               type="submit"
@@ -883,16 +1110,30 @@ export function InventoryPurchasingView({
               </div>
             ) : (
               <div className="divide-y divide-[#DCEAF3]">
-                {purchaseInvoices.map((po) => (
+                {purchaseInvoices.map((po) => {
+                  const totalUnits = po.lines.reduce((acc, l) => addDec(acc, l.totalBaseUnits, 2), '0.00');
+                  const hasUnits = cmpDec(totalUnits, '0') > 0;
+                  const exactUnitUsd = hasUnits ? divDec(po.reportingTotal, totalUnits, 4) : '0.0000';
+                  const unitRounded2 = roundCurrency(exactUnitUsd, 'USD');
+                  const unitExact = hasUnits && cmpDec(mulDec(unitRounded2, totalUnits, 2), roundCurrency(po.reportingTotal, 'USD')) === 0;
+                  return (
                   <div key={po.id} className="p-5 flex flex-wrap items-center justify-between gap-4">
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="font-mono text-sm font-bold text-[#142D4E]">{po.invoiceNumber}</span>
                         <span className="text-xs text-[#52677D]">· {getSupplierName(po.supplierId)}</span>
                       </div>
-                      <div className="text-xs text-[#52677D] mt-1 font-mono">
-                        {po.invoiceDate} · {formatMoney(po.totalAmount, po.currencyCode)} (USD: {formatMoney(po.reportingTotal)})
+                      <div className="text-xs text-[#52677D] mt-1 font-mono tabular-nums">
+                        {po.invoiceDate} · {formatMoney(po.totalAmount, po.currencyCode)} → {formatMoney(po.reportingTotal, 'USD')}
+                        {po.currencyCode !== 'USD' && po.fxRateLabel ? ` (${po.fxRateLabel})` : ''}
                       </div>
+                      {hasUnits && (
+                        <div className="text-[11px] text-[#52677D] mt-0.5 font-mono tabular-nums">
+                          {unitExact
+                            ? `${formatDecimalString(totalUnits, 2)} ${lang === 'ar' ? 'وحدة' : 'units'} × ${formatMoney(unitRounded2, 'USD')} = ${formatMoney(po.reportingTotal, 'USD')}`
+                            : `${formatMoney(po.reportingTotal, 'USD')} ÷ ${formatDecimalString(totalUnits, 2)} = $${formatDecimalString(exactUnitUsd, 4, true)}/${lang === 'ar' ? 'وحدة' : 'unit'}`}
+                        </div>
+                      )}
                     </div>
                     <div>
                       {po.receipt && po.receipt.status === 'draft' ? (
@@ -912,7 +1153,8 @@ export function InventoryPurchasingView({
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1030,8 +1272,8 @@ export function InventoryPurchasingView({
             </form>
           </div>
 
-          <section className="lg:col-span-7 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden h-fit">
-            <div className="px-6 py-4 border-b border-[#DCEAF3]">
+          <section className="lg:col-span-7 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden h-fit min-w-0">
+            <div className="px-4 sm:px-6 py-4 border-b border-[#DCEAF3]">
               <h2 className="text-base font-semibold text-[#142D4E]">
                 {lang === 'ar' ? 'سجل الحركات المخزنية (غير قابل للحذف)' : 'Immutable Stock Movements'}
               </h2>
@@ -1041,34 +1283,51 @@ export function InventoryPurchasingView({
                 {lang === 'ar' ? 'لا توجد حركات مخزنية مسجلة حتى الآن.' : 'No stock movements recorded yet.'}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
-                    <tr>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'النوع' : 'Type'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الكمية' : 'Qty'}</th>
-                      <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'التكلفة USD' : 'Total USD'}</th>
-                      <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'السبب' : 'Reason'}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#DCEAF3]">
-                    {movements.map((mv) => (
-                      <tr key={mv.id} className="hover:bg-[#F1F8FC]/60">
-                        <td className="py-3 px-4 font-mono text-xs text-[#142D4E]">{mv.movementType}</td>
-                        <td className="py-3 px-4 text-[#142D4E]">{getMaterialName(mv.materialId)}</td>
-                        <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#142D4E]">
-                          {formatDecimalString(mv.quantityBase, 2)}
-                        </td>
-                        <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D]">
-                          {formatMoney(mv.totalCostReporting)}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-[#52677D]">{mv.reason || '—'}</td>
+              <>
+                <div className="md:hidden divide-y divide-[#DCEAF3]">
+                  {movements.map((mv) => (
+                    <div key={mv.id} className="p-4 space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="font-medium text-sm text-[#142D4E]">{getMaterialName(mv.materialId)}</div>
+                        <span className="font-mono text-xs text-[#1686D9] shrink-0">{formatMoney(mv.totalCostReporting)}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-xs text-[#52677D]">
+                        <span className="font-mono">{mv.movementType}</span>
+                        <span className="font-mono font-semibold text-[#142D4E]">{formatDecimalString(mv.quantityBase, 2)}</span>
+                      </div>
+                      {mv.reason && <div className="text-xs text-[#52677D]">{mv.reason}</div>}
+                    </div>
+                  ))}
+                </div>
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full min-w-[580px] text-sm">
+                    <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                      <tr>
+                        <th className="py-3 px-4 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'النوع' : 'Type'}</th>
+                        <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المادة' : 'Material'}</th>
+                        <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'الكمية' : 'Qty'}</th>
+                        <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'التكلفة USD' : 'Total USD'}</th>
+                        <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'السبب' : 'Reason'}</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-[#DCEAF3]">
+                      {movements.map((mv) => (
+                        <tr key={mv.id} className="hover:bg-[#F1F8FC]/60">
+                          <td className="py-3 px-4 font-mono text-xs text-[#142D4E] whitespace-nowrap">{mv.movementType}</td>
+                          <td className="py-3 px-4 text-[#142D4E] min-w-[140px]">{getMaterialName(mv.materialId)}</td>
+                          <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#142D4E] whitespace-nowrap">
+                            {formatDecimalString(mv.quantityBase, 2)}
+                          </td>
+                          <td className="py-3 px-4 text-end font-mono tabular-nums text-[#52677D] whitespace-nowrap">
+                            {formatMoney(mv.totalCostReporting)}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-[#52677D] min-w-[140px]">{mv.reason || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
         </div>

@@ -12,6 +12,7 @@ import {
 } from '../db/schema.ts';
 import { requireAuth, requirePermission, type AuthRequest } from '../middleware/auth.ts';
 import { recordAuditLog } from '../services/costing.ts';
+import { getOptionalEnv } from '../lib/env.ts';
 
 type DbExecutor = typeof db;
 
@@ -122,7 +123,7 @@ export const notificationsRouter = Router();
 // Webhook endpoint (external provider callback — verified by signature, no user bearer auth)
 notificationsRouter.post('/webhooks/notifications/:provider', async (req, res) => {
   try {
-    const secret = process.env['NOTIFICATION_WEBHOOK_SECRET'];
+    const secret = getOptionalEnv('NOTIFICATION_WEBHOOK_SECRET');
     if (!secret) {
       res.status(503).json({ error: 'Notification webhook secret is not configured' });
       return;
@@ -432,7 +433,7 @@ notificationsRouter.post('/notifications/jobs/:id/retry', requirePermission('app
 
     const nextAttempt = job.attemptCount + 1;
     // Note: No external WhatsApp provider configured in P2 staging — mark QUEUED for provider dispatch & record retry attempt
-    const hasProvider = Boolean(process.env['WHATSAPP_PROVIDER_URL']);
+    const hasProvider = Boolean(getOptionalEnv('WHATSAPP_PROVIDER_URL'));
     const newStatus = hasProvider ? 'SENT' : 'QUEUED';
     const [updated] = await db
       .update(notificationJobs)

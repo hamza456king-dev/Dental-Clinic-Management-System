@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, BellRing, Plus, Search, UserPlus } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Archive, BellRing, Plus, Search, Trash2, UserPlus } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type {
   Allergy,
@@ -14,6 +14,8 @@ import type {
   TreatmentPlan,
 } from '../types/clinic.ts';
 import { t } from '../i18n/translations.ts';
+import { formatLocalDate, formatStatusLabel, localizeApiError } from '../i18n/statusLabels.ts';
+import { comparePatientFileNumber, isValidPhone, normalizePhoneForCompare } from '../lib/validation.ts';
 import { Odontogram } from './Odontogram.tsx';
 
 interface PatientsViewProps {
@@ -42,6 +44,7 @@ export function PatientsView({
   onRefresh,
 }: PatientsViewProps) {
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
   const [showNewForm, setShowNewForm] = useState(false);
   const [newNameAr, setNewNameAr] = useState('');
   const [newNameEn, setNewNameEn] = useState('');
@@ -60,14 +63,26 @@ export function PatientsView({
   const [severityInput, setSeverityInput] = useState('severe');
   const [whatsappPref, setWhatsappPref] = useState<PatientNotificationPreference | null>(null);
   const [prefBusy, setPrefBusy] = useState(false);
+  const [creatingPatient, setCreatingPatient] = useState(false);
+  const [patientError, setPatientError] = useState<string | null>(null);
+  const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
+  const [sampleBusy, setSampleBusy] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveConfirm, setArchiveConfirm] = useState<{ upcomingAppointments: number; openBalanceInvoices: number } | null>(null);
+
+  const requestSeqRef = useRef(0);
+  const createInFlightRef = useRef(false);
 
   const activeId = selectedPatientId || patients[0]?.id || null;
+  const sampleCount = patients.filter((p) => p.isSample).length;
 
   const loadPatientDetail = async (id: string) => {
+    const seq = ++requestSeqRef.current;
     const [detailRes, prefRes] = await Promise.all([
       authFetch(`/api/v1/patients/${id}`),
       authFetch(`/api/v1/patients/${id}/notification-preferences`),
     ]);
+    if (seq !== requestSeqRef.current) return;
     if (detailRes.ok) {
       const data = await detailRes.json();
       setDetail(data);
@@ -81,48 +96,165 @@ export function PatientsView({
     }
   };
 
+  const resetNewPatientForm = () => {
+    setNewNameAr('');
+    setNewNameEn('');
+    setNewPhone('');
+    setNewGender('male');
+    setNewAllergy('');
+    setNewChronic('');
+    setDuplicateWarning(null);
+    setPatientError(null);
+  };
+
   useEffect(() => {
+    setDetail(null);
+    setWhatsappPref(null);
+    setArchiveConfirm(null);
+    setPatientError(null);
     if (activeId) {
       void loadPatientDetail(activeId);
-    } else {
-      setDetail(null);
-      setWhatsappPref(null);
     }
   }, [activeId]);
 
-  const filteredPatients = patients.filter(
-    (p) =>
-      p.fullNameAr.includes(search) ||
-      p.fullName.toLowerCase().includes(search.toLowerCase()) ||
-      p.phone.includes(search) ||
-      p.fileNumber.toLowerCase().includes(search.toLowerCase()),
-  );
+  const sortedPatients = [...patients].sort((a, b) => comparePatientFileNumber(a.fileNumber, b.fileNumber));
+  const searchTrimmed = search.trim();
+  const searchLower = searchTrimmed.toLowerCase();
+  const searchDigits = normalizePhoneForCompare(searchTrimmed);
 
-  const handleCreatePatient = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const filteredPatients = sortedPatients.filter((p) => {
+    if (!searchTrimmed) return true;
+    return (
+      p.fullNameAr.toLowerCase().includes(searchLower) ||
+      p.fullName.toLowerCase().includes(searchLower) ||
+      p.phone.toLowerCase().includes(searchLower) ||
+      p.fileNumber.toLowerCase().includes(searchLower) ||
+      (searchDigits.length >= 3 && normalizePhoneForCompare(p.phone).includes(searchDigits))
+    );
+  });
+
+  const PATIENTS_PAGE_SIZE = 20;
+  const totalPages = Math.max(1, Math.ceil(filteredPatients.length / PATIENTS_PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const pageStart = (currentPage - 1) * PATIENTS_PAGE_SIZE;
+  const pagedPatients = filteredPatients.slice(pageStart, pageStart + PATIENTS_PAGE_SIZE);
+
+  const submitNewPatient = async (allowDuplicate = false) => {
+    if (createInFlightRef.current) return;
     if (!newNameAr.trim() || !newPhone.trim()) return;
-    const res = await authFetch('/api/v1/patients', {
-      method: 'POST',
-      body: JSON.stringify({
-        fullNameAr: newNameAr.trim(),
-        fullName: newNameEn.trim() || newNameAr.trim(),
-        phone: newPhone.trim(),
-        gender: newGender,
-        initialAllergy: newAllergy.trim(),
-        chronicDiseases: newChronic.trim(),
-        primaryDentistId: staff[0]?.id,
-      }),
-    });
-    if (res.ok) {
+    if (!isValidPhone(newPhone)) {
+      setPatientError(
+        lang === 'ar'
+          ? 'رقم الهاتف غير صالح. استخدم أرقاماً ورمز + ومسافات فقط (6 إلى 16 خانة).'
+          : 'Invalid phone number. Use digits, +, and spaces only (6–16 digits).',
+      );
+      return;
+    }
+    createInFlightRef.current = true;
+    setCreatingPatient(true);
+    setPatientError(null);
+    setDuplicateWarning(null);
+    try {
+      const idempKey = `pat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const res = await authFetch('/api/v1/patients', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempKey },
+        body: JSON.stringify({
+          fullNameAr: newNameAr.trim(),
+          fullName: newNameEn.trim() || newNameAr.trim(),
+          phone: newPhone.trim(),
+          gender: newGender,
+          initialAllergy: newAllergy.trim(),
+          chronicDiseases: newChronic.trim(),
+          primaryDentistId: staff[0]?.id,
+          allowDuplicate,
+        }),
+      });
+      if (res.status === 409) {
+        const errData = await res.json().catch(() => ({}));
+        if (errData.code === 'DUPLICATE_PATIENT') {
+          setDuplicateWarning(
+            localizeApiError(
+              errData.error || (lang === 'ar' ? 'يوجد مريض مسجل بنفس الاسم والهاتف.' : 'A patient with the same name and phone already exists.'),
+              lang,
+            ),
+          );
+          return;
+        }
+        setPatientError(localizeApiError(errData.error, lang));
+        return;
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setPatientError(localizeApiError(errData.error, lang));
+        return;
+      }
       const data = await res.json();
       setNewNameAr('');
       setNewNameEn('');
       setNewPhone('');
       setNewAllergy('');
       setNewChronic('');
-      setShowNewForm(false);
+      setDuplicateWarning(null);
       await onRefresh();
+      setDetail(null);
       onSelectPatient(data.patient.id);
+      setShowNewForm(false);
+    } finally {
+      createInFlightRef.current = false;
+      setCreatingPatient(false);
+    }
+  };
+
+  const handleCreatePatient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitNewPatient(false);
+  };
+
+  const handlePurgeSampleData = async () => {
+    setSampleBusy(true);
+    setPatientError(null);
+    try {
+      const res = await authFetch('/api/v1/system/sample-data/purge', {
+        method: 'POST',
+        body: JSON.stringify({ confirm: 'DELETE_SAMPLE_DATA' }),
+      });
+      if (res.ok) {
+        setDetail(null);
+        await onRefresh();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        setPatientError(localizeApiError(d.error, lang));
+      }
+    } finally {
+      setSampleBusy(false);
+    }
+  };
+
+  const handleArchivePatient = async (confirmed = false) => {
+    if (!activeId) return;
+    setArchiveBusy(true);
+    setPatientError(null);
+    try {
+      const res = await authFetch(`/api/v1/patients/${activeId}/archive`, {
+        method: 'POST',
+        body: JSON.stringify({ confirm: confirmed }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.requiresConfirmation) {
+          setArchiveConfirm(data.warnings);
+        } else {
+          setArchiveConfirm(null);
+          setDetail(null);
+          await onRefresh();
+        }
+      } else {
+        const d = await res.json().catch(() => ({}));
+        setPatientError(localizeApiError(d.error, lang));
+      }
+    } finally {
+      setArchiveBusy(false);
     }
   };
 
@@ -154,6 +286,9 @@ export function PatientsView({
     });
     if (res.ok) {
       await loadPatientDetail(activeId);
+    } else {
+      const d = await res.json().catch(() => ({}));
+      setPatientError(localizeApiError(d.error, lang));
     }
   };
 
@@ -179,16 +314,26 @@ export function PatientsView({
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
       {/* Left patient registry */}
-      <aside className="lg:col-span-4 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden h-fit">
+      <aside className="lg:col-span-4 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden h-fit min-w-0">
         <div className="p-4 border-b border-[#DCEAF3] space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-semibold text-[#142D4E]">
-              {lang === 'ar' ? 'سجل المرضى' : 'Patient Registry'}
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar' ? 'سجل المرضى' : 'Patient Registry'}
+              </h2>
+              <span className="rounded-md bg-[#EBF6FD] px-2 py-0.5 font-mono text-xs font-semibold text-[#142D4E] tabular-nums">
+                {searchTrimmed
+                  ? `${filteredPatients.length} / ${sortedPatients.length}`
+                  : sortedPatients.length}
+              </span>
+            </div>
             <button
               type="button"
-              onClick={() => setShowNewForm(!showNewForm)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1686D9] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] whitespace-nowrap shrink-0"
+              onClick={() => {
+                if (showNewForm) resetNewPatientForm();
+                setShowNewForm(!showNewForm);
+              }}
+              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1686D9] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] whitespace-nowrap shrink-0"
             >
               <UserPlus className="h-3.5 w-3.5" />
               <span>{t(lang, 'addPatient')}</span>
@@ -200,67 +345,164 @@ export function PatientsView({
             <input
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               placeholder={lang === 'ar' ? 'بحث بالاسم، الهاتف، أو رقم الملف...' : 'Search name, phone, file #...'}
               className="w-full rounded-lg border border-slate-200 ps-9 pe-3 py-2 text-sm"
             />
           </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#52677D]">
+            <span>
+              {lang === 'ar'
+                ? searchTrimmed
+                  ? `النتائج: ${filteredPatients.length} من أصل ${sortedPatients.length} مريض`
+                  : `الإجمالي: ${sortedPatients.length} مريض`
+                : searchTrimmed
+                  ? `Results: ${filteredPatients.length} of ${sortedPatients.length}`
+                  : `Total: ${sortedPatients.length} patients`}
+            </span>
+            {filteredPatients.length > 0 && (
+              <span className="font-mono tabular-nums">
+                {lang === 'ar'
+                  ? `عرض ${pageStart + 1}–${Math.min(pageStart + PATIENTS_PAGE_SIZE, filteredPatients.length)}`
+                  : `Showing ${pageStart + 1}–${Math.min(pageStart + PATIENTS_PAGE_SIZE, filteredPatients.length)}`}
+              </span>
+            )}
+          </div>
         </div>
+
+        {sampleCount > 0 && (
+          <div className="px-4 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] font-medium text-amber-900">
+              {lang === 'ar'
+                ? `يوجد ${sampleCount} مريض ببيانات نموذجية معزولة.`
+                : `${sampleCount} sample patient(s) detected.`}
+            </div>
+            <button
+              type="button"
+              disabled={sampleBusy}
+              onClick={() => void handlePurgeSampleData()}
+              className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>{lang === 'ar' ? 'حذف كل البيانات النموذجية' : 'Delete sample data'}</span>
+            </button>
+          </div>
+        )}
+
+        {patientError && (
+          <div className="px-4 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-800">
+            {patientError}
+          </div>
+        )}
 
         {showNewForm && (
           <form onSubmit={handleCreatePatient} className="p-4 bg-slate-50 border-b border-slate-200 space-y-3">
-            <input
-              type="text"
-              value={newNameAr}
-              onChange={(e) => setNewNameAr(e.target.value)}
-              placeholder={lang === 'ar' ? 'الاسم الكامل بالعربية *' : 'Arabic Full Name *'}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
-              required
-            />
-            <input
-              type="text"
-              value={newNameEn}
-              onChange={(e) => setNewNameEn(e.target.value)}
-              placeholder={lang === 'ar' ? 'الاسم بالإنكليزية (اختياري)' : 'English Name'}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
-            />
-            <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                {lang === 'ar' ? 'الاسم الكامل للمريض *' : 'Patient Full Name *'}
+              </label>
               <input
                 type="text"
-                value={newPhone}
-                onChange={(e) => setNewPhone(e.target.value)}
-                placeholder={lang === 'ar' ? 'رقم الهاتف *' : 'Phone *'}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-mono"
+                value={newNameAr}
+                onChange={(e) => setNewNameAr(e.target.value)}
+                maxLength={120}
+                placeholder={lang === 'ar' ? 'الاسم الكامل بالعربية *' : 'Arabic Full Name *'}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
                 required
               />
-              <select
-                value={newGender}
-                onChange={(e) => setNewGender(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
-              >
-                <option value="male">{lang === 'ar' ? 'ذكر' : 'Male'}</option>
-                <option value="female">{lang === 'ar' ? 'أنثى' : 'Female'}</option>
-              </select>
             </div>
-            <input
-              type="text"
-              value={newAllergy}
-              onChange={(e) => setNewAllergy(e.target.value)}
-              placeholder={lang === 'ar' ? 'حساسية دوائية (اختياري)' : 'Drug allergy (optional)'}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
-            />
-            <input
-              type="text"
-              value={newChronic}
-              onChange={(e) => setNewChronic(e.target.value)}
-              placeholder={lang === 'ar' ? 'أمراض مزمنة (اختياري)' : 'Chronic conditions (optional)'}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
-            />
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                {lang === 'ar' ? 'الاسم بالإنكليزية (اختياري)' : 'English Name (optional)'}
+              </label>
+              <input
+                type="text"
+                value={newNameEn}
+                onChange={(e) => setNewNameEn(e.target.value)}
+                maxLength={120}
+                placeholder={lang === 'ar' ? 'الاسم بالإنكليزية (اختياري)' : 'English Name'}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
+              <div className="min-w-0">
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {lang === 'ar' ? 'رقم الهاتف *' : 'Phone *'}
+                </label>
+                <input
+                  type="tel"
+                  dir="ltr"
+                  value={newPhone}
+                  onChange={(e) => setNewPhone(e.target.value)}
+                  maxLength={32}
+                  placeholder="+000 0000 0000"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-mono"
+                  required
+                />
+              </div>
+              <div className="min-w-0">
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {lang === 'ar' ? 'الجنس' : 'Gender'}
+                </label>
+                <select
+                  value={newGender}
+                  onChange={(e) => setNewGender(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="male">{lang === 'ar' ? 'ذكر' : 'Male'}</option>
+                  <option value="female">{lang === 'ar' ? 'أنثى' : 'Female'}</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                {lang === 'ar' ? 'حساسية دوائية (اختياري)' : 'Drug Allergy (optional)'}
+              </label>
+              <input
+                type="text"
+                value={newAllergy}
+                onChange={(e) => setNewAllergy(e.target.value)}
+                maxLength={120}
+                placeholder={lang === 'ar' ? 'مثال: بنسلين' : 'e.g. Penicillin'}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                {lang === 'ar' ? 'أمراض مزمنة (اختياري)' : 'Chronic Conditions (optional)'}
+              </label>
+              <input
+                type="text"
+                value={newChronic}
+                onChange={(e) => setNewChronic(e.target.value)}
+                maxLength={500}
+                placeholder={lang === 'ar' ? 'مثال: سكري، ضغط' : 'e.g. Diabetes, HTN'}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+            {duplicateWarning && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 space-y-2">
+                <div>{duplicateWarning}</div>
+                <button
+                  type="button"
+                  disabled={creatingPatient}
+                  onClick={() => void submitNewPatient(true)}
+                  className="rounded-md bg-amber-700 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-800 disabled:opacity-60"
+                >
+                  {lang === 'ar' ? 'تأكيد الإضافة رغم التكرار' : 'Confirm Add Anyway'}
+                </button>
+              </div>
+            )}
             <button
               type="submit"
-              className="w-full rounded-lg bg-[#1686D9] py-2 text-xs font-semibold text-white hover:bg-[#0F6EB8]"
+              disabled={creatingPatient}
+              className="w-full rounded-lg bg-[#1686D9] py-2 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-60"
             >
-              {t(lang, 'save')}
+              {creatingPatient ? (lang === 'ar' ? 'جاري الحفظ...' : 'Saving...') : t(lang, 'save')}
             </button>
           </form>
         )}
@@ -268,12 +510,16 @@ export function PatientsView({
         <div className="divide-y divide-[#DCEAF3] max-h-[540px] overflow-y-auto">
           {filteredPatients.length === 0 ? (
             <div className="p-6 text-center text-xs text-[#52677D]">
-              {lang === 'ar'
-                ? 'لا يوجد مرضى مسجلون بعد. اضغط "إضافة مريض جديد" للبدء.'
-                : 'No patients registered yet. Click "New Patient" to add one.'}
+              {searchTrimmed
+                ? lang === 'ar'
+                  ? 'لا توجد نتائج مطابقة للبحث.'
+                  : 'No matching patients found.'
+                : lang === 'ar'
+                  ? 'لا يوجد مرضى مسجلون بعد. اضغط "إضافة مريض جديد" للبدء.'
+                  : 'No patients registered yet. Click "New Patient" to add one.'}
             </div>
           ) : (
-            filteredPatients.map((p) => {
+            pagedPatients.map((p) => {
               const hasAlerts = (p.allergies && p.allergies.length > 0) || p.medicalHistory?.diabetes || p.medicalHistory?.hypertension || p.medicalHistory?.bleedingDisorder;
               const isSelected = p.id === activeId;
               return (
@@ -305,10 +551,34 @@ export function PatientsView({
             })
           )}
         </div>
+
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between gap-2 border-t border-[#DCEAF3] bg-[#F7FBFE] px-3 py-2 text-xs">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="min-h-[44px] sm:min-h-[32px] rounded-lg border border-[#DCEAF3] bg-white px-3 py-1 font-medium text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-45"
+            >
+              {lang === 'ar' ? 'السابق' : 'Prev'}
+            </button>
+            <span className="font-mono text-[11px] font-semibold text-[#52677D] tabular-nums">
+              {lang === 'ar' ? `صفحة ${currentPage} من ${totalPages}` : `Page ${currentPage} / ${totalPages}`}
+            </span>
+            <button
+              type="button"
+              disabled={currentPage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="min-h-[44px] sm:min-h-[32px] rounded-lg border border-[#DCEAF3] bg-white px-3 py-1 font-medium text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-45"
+            >
+              {lang === 'ar' ? 'التالي' : 'Next'}
+            </button>
+          </div>
+        )}
       </aside>
 
       {/* Right patient profile + medical alerts + Odontogram */}
-      <div className="lg:col-span-8 space-y-6">
+      <div className="lg:col-span-8 space-y-6 min-w-0">
         {detail ? (
           <>
             {/* Persistent Medical & Allergy Alert Banner */}
@@ -324,7 +594,7 @@ export function PatientsView({
                   <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-red-800">
                     {detail.allergies.map((a) => (
                       <span key={a.id} className="font-medium">
-                        • {a.allergen} ({a.severity})
+                        • {a.allergen} ({formatStatusLabel(a.severity, lang)})
                       </span>
                     ))}
                     {detail.medicalHistory?.hypertension && <span>• {lang === 'ar' ? 'ارتفاع ضغط الدم' : 'Hypertension'}</span>}
@@ -336,10 +606,10 @@ export function PatientsView({
               </div>
             )}
 
-            <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6">
               <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-slate-100">
-                <div>
-                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     <span className="font-mono font-semibold text-teal-800">{detail.patient.fileNumber}</span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono">{detail.patient.phone}</span>
@@ -355,30 +625,67 @@ export function PatientsView({
                   <h2 className="mt-1 text-xl font-bold text-slate-900">
                     {lang === 'ar' ? detail.patient.fullNameAr : detail.patient.fullName}
                   </h2>
-                  {onOpenFullFile && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    {onOpenFullFile && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFullFile(detail.patient.id)}
+                        className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)] transition"
+                      >
+                        {lang === 'ar' ? 'فتح الملف الكامل والمخطط ثلاثي الأبعاد (3D)' : 'Open Full 9-Tab File & 3D Chart'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => onOpenFullFile(detail.patient.id)}
-                      className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--color-primary-hover)] transition"
+                      disabled={archiveBusy}
+                      onClick={() => void handleArchivePatient(false)}
+                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                     >
-                      {lang === 'ar' ? 'فتح الملف الكامل والمخطط ثلاثي الأبعاد (3D)' : 'Open Full 9-Tab File & 3D Chart'}
+                      <Archive className="h-3.5 w-3.5" />
+                      <span>{lang === 'ar' ? 'أرشفة آمنة للمريض' : 'Archive Patient'}</span>
                     </button>
+                  </div>
+                  {archiveConfirm && (
+                    <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-2">
+                      <div>
+                        {lang === 'ar'
+                          ? `تأكيد الأرشفة: لدى هذا المريض ${archiveConfirm.upcomingAppointments} موعد نشط و${archiveConfirm.openBalanceInvoices} فاتورة غير مسددة. لن تُحذف أي بيانات طبية أو مالية.`
+                          : `Confirm archive: ${archiveConfirm.upcomingAppointments} active appointment(s) and ${archiveConfirm.openBalanceInvoices} unpaid invoice(s). No medical/financial history will be deleted.`}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={archiveBusy}
+                          onClick={() => void handleArchivePatient(true)}
+                          className="rounded-md bg-amber-700 px-3 py-1 font-semibold text-white hover:bg-amber-800"
+                        >
+                          {lang === 'ar' ? 'تأكيد الأرشفة' : 'Confirm Archive'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setArchiveConfirm(null)}
+                          className="rounded-md border border-amber-300 bg-white px-3 py-1 text-amber-900"
+                        >
+                          {t(lang, 'cancel')}
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
 
                 {/* Quick allergy adder */}
-                <form onSubmit={handleAddAllergy} className="flex flex-wrap items-center gap-2">
+                <form onSubmit={handleAddAllergy} className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                   <input
                     type="text"
                     value={allergenInput}
                     onChange={(e) => setAllergenInput(e.target.value)}
                     placeholder={lang === 'ar' ? 'تسجيل حساسية جديدة...' : 'Add allergy...'}
-                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
+                    className="w-full min-[430px]:w-auto min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2 sm:py-1.5 text-xs"
                   />
                   <select
                     value={severityInput}
                     onChange={(e) => setSeverityInput(e.target.value)}
-                    className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+                    className="rounded-lg border border-slate-200 px-2.5 py-2 sm:py-1.5 text-xs"
                   >
                     <option value="mild">{lang === 'ar' ? 'خفيفة' : 'Mild'}</option>
                     <option value="moderate">{lang === 'ar' ? 'متوسطة' : 'Moderate'}</option>
@@ -386,7 +693,7 @@ export function PatientsView({
                   </select>
                   <button
                     type="submit"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+                    className="inline-flex min-h-[44px] sm:min-h-[32px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>{lang === 'ar' ? 'إضافة حساسية' : 'Add'}</span>
@@ -406,7 +713,7 @@ export function PatientsView({
                       {whatsappPref?.optInStatus && whatsappPref.consentRecordedAt && (
                         <span className="ms-2 font-mono text-emerald-700">
                           · {t(lang, 'consentRecorded')}{' '}
-                          {new Date(whatsappPref.consentRecordedAt).toLocaleDateString()}
+                          {formatLocalDate(whatsappPref.consentRecordedAt, lang)}
                         </span>
                       )}
                     </div>
@@ -434,6 +741,8 @@ export function PatientsView({
 
               <div className="mt-6">
                 <Odontogram
+                  key={detail.patient.id}
+                  patientId={detail.patient.id}
                   lang={lang}
                   findings={detail.toothFindings}
                   plannedItems={treatmentPlans

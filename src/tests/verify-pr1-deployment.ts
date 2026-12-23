@@ -71,24 +71,35 @@ async function runTests(): Promise<void> {
     );
   });
 
-  await check('P1.4 Production Cloud Run without explicit DEPLOYMENT_MODE fails fast', () => {
+  await check('P1.4 Production Cloud Run warns by default and fails fast with STRICT_PERSISTENCE_GUARD=true', () => {
+    const defaultCloudRun = assertDeploymentConfig({
+      NODE_ENV: 'production',
+      K_SERVICE: 'dental-clinic-os',
+    });
+    assert.equal(defaultCloudRun.mode, 'local');
+    assert.ok(
+      defaultCloudRun.warnings.some((w) => w.includes('Cloud Run production detected')),
+      'Expected loud Cloud Run ephemeral storage warning',
+    );
     assert.throws(
       () =>
         assertDeploymentConfig({
           NODE_ENV: 'production',
           K_SERVICE: 'dental-clinic-os',
+          STRICT_PERSISTENCE_GUARD: 'true',
         }),
       /EPHEMERAL_CLOUD_RUN_BLOCKED/,
     );
   });
 
-  await check('P1.5 Production Cloud Run local mode requires LOCAL_PERSISTENT_VOLUME_CONFIRMED=true', () => {
+  await check('P1.5 Production Cloud Run local mode requires LOCAL_PERSISTENT_VOLUME_CONFIRMED=true when STRICT_PERSISTENCE_GUARD=true', () => {
     assert.throws(
       () =>
         assertDeploymentConfig({
           NODE_ENV: 'production',
           K_SERVICE: 'dental-clinic-os',
           DEPLOYMENT_MODE: 'local',
+          STRICT_PERSISTENCE_GUARD: 'true',
         }),
       /EPHEMERAL_STORAGE_RISK/,
     );
@@ -96,6 +107,7 @@ async function runTests(): Promise<void> {
       NODE_ENV: 'production',
       K_SERVICE: 'dental-clinic-os',
       DEPLOYMENT_MODE: 'local',
+      STRICT_PERSISTENCE_GUARD: 'true',
       LOCAL_PERSISTENT_VOLUME_CONFIRMED: 'true',
     });
     assert.equal(ok.mode, 'local');

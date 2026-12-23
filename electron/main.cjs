@@ -66,11 +66,16 @@ async function startLocalBackend() {
   const serverEntry = path.join(__dirname, '..', 'dist-server', 'server.js');
   const fallbackEntry = path.join(__dirname, '..', 'server.ts');
 
+  const rawJwtSecret = typeof process.env.JWT_SECRET === 'string' ? process.env.JWT_SECRET.trim() : '';
+  const disabledSentinels = new Set(['disabled', 'false', 'off', 'none']);
+  const normalizedJwtSecret =
+    rawJwtSecret && !disabledSentinels.has(rawJwtSecret.toLowerCase()) ? rawJwtSecret : null;
+
   const env = {
     ...process.env,
     NODE_ENV: 'production',
     DEPLOYMENT_MODE: 'electron',
-    JWT_SECRET: process.env.JWT_SECRET || loadOrCreateDesktopJwtSecret(userDataDir),
+    JWT_SECRET: normalizedJwtSecret || loadOrCreateDesktopJwtSecret(userDataDir),
     BIND_HOST: '127.0.0.1',
     PORT: String(port),
     DATA_DIR: dataDir,

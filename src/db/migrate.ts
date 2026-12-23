@@ -172,6 +172,8 @@ CREATE TABLE IF NOT EXISTS patients (
   referral_source TEXT,
   primary_dentist_id TEXT REFERENCES users(id),
   notes TEXT,
+  is_sample INTEGER NOT NULL DEFAULT 0,
+  archived_at TEXT,
   is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
@@ -976,13 +978,157 @@ export function runMigrations(): void {
   if (!idemCols.some((c) => c.name === 'request_hash')) {
     sqlite.exec(`ALTER TABLE idempotency_keys ADD COLUMN request_hash TEXT;`);
   }
+  const patientCols = sqlite.prepare(`PRAGMA table_info(patients)`).all() as Array<{ name: string }>;
+  if (!patientCols.some((c) => c.name === 'is_sample')) {
+    sqlite.exec(`ALTER TABLE patients ADD COLUMN is_sample INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!patientCols.some((c) => c.name === 'archived_at')) {
+    sqlite.exec(`ALTER TABLE patients ADD COLUMN archived_at TEXT;`);
+  }
   sqlite.exec(
     `CREATE UNIQUE INDEX IF NOT EXISTS idempotency_clinic_key_idx ON idempotency_keys(clinic_id, key);`,
   );
 
-  // Full-text search index (FTS5) for lightning-fast Ctrl+K patient search
+  // Price Book & Automatic Treatment Cost Estimation tables (idempotent)
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS price_book_items (
+      id TEXT PRIMARY KEY NOT NULL,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id),
+      code TEXT NOT NULL,
+      name TEXT NOT NULL,
+      name_ar TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'material',
+      unit TEXT NOT NULL DEFAULT 'unit',
+      pack_size TEXT NOT NULL DEFAULT '1',
+      units_per_pack TEXT NOT NULL DEFAULT '1.0000',
+      pack_price TEXT NOT NULL DEFAULT '0.0000',
+      unit_cost TEXT NOT NULL DEFAULT '0.0000',
+      sale_price TEXT,
+      currency_code TEXT NOT NULL DEFAULT 'USD',
+      supplier_name TEXT,
+      effective_date TEXT NOT NULL,
+      material_id TEXT REFERENCES materials(id),
+      is_sample_default INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS price_book_clinic_code_idx ON price_book_items(clinic_id, code);
+
+    CREATE TABLE IF NOT EXISTS cost_estimator_settings (
+      id TEXT PRIMARY KEY NOT NULL,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id),
+      chair_cost_per_hour TEXT NOT NULL DEFAULT '12.0000',
+      dentist_cost_per_hour TEXT NOT NULL DEFAULT '25.0000',
+      assistant_cost_per_hour TEXT NOT NULL DEFAULT '8.0000',
+      include_chair_time INTEGER NOT NULL DEFAULT 1,
+      include_staff_time INTEGER NOT NULL DEFAULT 0,
+      overhead_mode TEXT NOT NULL DEFAULT 'percent',
+      overhead_value TEXT NOT NULL DEFAULT '10.0000',
+      default_target_margin_pct TEXT NOT NULL DEFAULT '45.0000',
+      rounding_step TEXT NOT NULL DEFAULT '0.0100',
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS cost_est_settings_clinic_idx ON cost_estimator_settings(clinic_id);
+
+    CREATE TABLE IF NOT EXISTS cost_estimate_templates (
+      id TEXT PRIMARY KEY NOT NULL,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id),
+      code TEXT NOT NULL,
+      procedure_type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      name_ar TEXT NOT NULL,
+      default_minutes INTEGER NOT NULL DEFAULT 45,
+      bom_items_json TEXT NOT NULL DEFAULT '[]',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS cost_est_tpl_clinic_code_idx ON cost_estimate_templates(clinic_id, code);
+
+    CREATE TABLE IF NOT EXISTS cost_estimates (
+      id TEXT PRIMARY KEY NOT NULL,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id),
+      patient_id TEXT REFERENCES patients(id),
+      treatment_plan_id TEXT REFERENCES treatment_plans(id),
+      estimate_number TEXT NOT NULL,
+      title TEXT NOT NULL,
+      tooth_number TEXT NOT NULL,
+      arch TEXT NOT NULL,
+      tooth_type TEXT NOT NULL,
+      canals_count INTEGER NOT NULL DEFAULT 1,
+      sealer_type TEXT NOT NULL DEFAULT 'bioceramic',
+      filling_surfaces TEXT NOT NULL DEFAULT 'MOD',
+      crown_type TEXT NOT NULL DEFAULT 'zirconia',
+      currency_code TEXT NOT NULL DEFAULT 'USD',
+      fx_rate_snapshot TEXT NOT NULL DEFAULT '1.000000',
+      direct_materials_cost TEXT NOT NULL DEFAULT '0.0000',
+      lab_cost TEXT NOT NULL DEFAULT '0.0000',
+      consumables_cost TEXT NOT NULL DEFAULT '0.0000',
+      chair_staff_cost TEXT NOT NULL DEFAULT '0.0000',
+      overhead_cost TEXT NOT NULL DEFAULT '0.0000',
+      total_estimated_cost TEXT NOT NULL DEFAULT '0.0000',
+      estimated_cost_low TEXT NOT NULL DEFAULT '0.0000',
+      estimated_cost_high TEXT NOT NULL DEFAULT '0.0000',
+      target_margin_pct TEXT NOT NULL DEFAULT '45.0000',
+      suggested_patient_price TEXT NOT NULL DEFAULT '0.0000',
+      approved_patient_price TEXT NOT NULL DEFAULT '0.0000',
+      discount_amount TEXT NOT NULL DEFAULT '0.0000',
+      tax_percent TEXT NOT NULL DEFAULT '0.0000',
+      tax_amount TEXT NOT NULL DEFAULT '0.0000',
+      net_patient_total TEXT NOT NULL DEFAULT '0.0000',
+      estimated_profit TEXT NOT NULL DEFAULT '0.0000',
+      estimated_margin_pct TEXT NOT NULL DEFAULT '0.0000',
+      assumptions_json TEXT NOT NULL DEFAULT '[]',
+      price_book_snapshot_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'saved',
+      created_by TEXT REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cost_estimate_items (
+      id TEXT PRIMARY KEY NOT NULL,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id),
+      estimate_id TEXT NOT NULL REFERENCES cost_estimates(id),
+      price_book_item_id TEXT REFERENCES price_book_items(id),
+      material_id TEXT REFERENCES materials(id),
+      section TEXT NOT NULL,
+      procedure_group TEXT NOT NULL,
+      name TEXT NOT NULL,
+      name_ar TEXT NOT NULL,
+      unit TEXT NOT NULL,
+      quantity TEXT NOT NULL,
+      unit_cost TEXT NOT NULL,
+      line_total TEXT NOT NULL,
+      currency_code TEXT NOT NULL DEFAULT 'USD',
+      original_unit_cost TEXT NOT NULL,
+      is_manual_override INTEGER NOT NULL DEFAULT 0,
+      basis_note TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS owner_claims (
+      id TEXT PRIMARY KEY NOT NULL,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id),
+      claimed_by_email TEXT NOT NULL,
+      consumed_at TEXT NOT NULL
+    );
+  `);
+
   try {
-    sqlite.exec(`
+    sqlite.exec(`ALTER TABLE clinics ADD COLUMN timezone TEXT DEFAULT 'Asia/Kuwait';`);
+  } catch {
+    // ignore if already exists
+  }
+
+  // Full-text search index (FTS5) for lightning-fast Ctrl+K patient search
+  ensurePatientFtsTable(sqlite);
+}
+
+export function ensurePatientFtsTable(targetSqlite = sqlite): boolean {
+  try {
+    targetSqlite.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS patients_fts USING fts5(
         patient_id UNINDEXED,
         clinic_id UNINDEXED,
@@ -1006,8 +1152,19 @@ export function runMigrations(): void {
         VALUES (new.id, new.clinic_id, new.file_number, new.full_name, new.full_name_ar, new.phone, COALESCE(new.notes, ''));
       END;
     `);
+    return true;
   } catch (err) {
     console.warn('FTS5 virtual table unavailable in this SQLite build; falling back to LIKE search:', err);
+    try {
+      targetSqlite.exec(`
+        DROP TRIGGER IF EXISTS patients_ai;
+        DROP TRIGGER IF EXISTS patients_ad;
+        DROP TRIGGER IF EXISTS patients_au;
+      `);
+    } catch {
+      // ignore trigger drop error
+    }
+    return false;
   }
 }
 

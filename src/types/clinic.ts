@@ -120,6 +120,8 @@ export interface Patient {
   address: string | null;
   primaryDentistId: string | null;
   notes?: string | null;
+  isSample?: boolean;
+  archivedAt?: string | null;
   allergies?: Allergy[];
   medicalHistory?: MedicalHistory | null;
 }
@@ -405,6 +407,8 @@ export interface PurchaseInvoice {
   currencyCode: string;
   totalAmount: string;
   reportingTotal: string;
+  fxRateApplied?: string | null;
+  fxRateLabel?: string | null;
   status: string;
   lines: Array<{
     id: string;
@@ -431,7 +435,7 @@ export interface CashAccount {
   nameAr: string;
   accountType: string;
   currencyCode: string;
-  currentBalance: string;
+  currentBalance: string | null;
 }
 
 export interface PatientInvoice {
@@ -484,7 +488,12 @@ export interface Expense {
 
 export interface AuditLog {
   id: string;
+  chainSeq?: number | null;
   actorEmail: string;
+  actorName?: string | null;
+  actorNameAr?: string | null;
+  actorRole?: string | null;
+  isDemo?: boolean;
   action: string;
   entityType: string;
   entityId: string;
@@ -549,6 +558,29 @@ export interface CashShiftClosing {
   createdAt: string;
 }
 
+export interface VarianceComponentRow {
+  key: 'materials' | 'lab' | 'consumables' | 'time' | 'overhead' | 'total';
+  labelAr: string;
+  labelEn: string;
+  estimatedUSD: string;
+  actualUSD: string;
+  varianceUSD: string;
+  variancePct: string | null;
+}
+
+export interface ReportVarianceBreakdown {
+  source: 'cost_estimates' | 'treatment_plan_items' | 'none';
+  costEstimateCount: number;
+  planItemCount: number;
+  approvedExecutionCount: number;
+  draftExecutionCount: number;
+  hasActuals: boolean;
+  statusNoteAr: string | null;
+  statusNoteEn: string | null;
+  components: VarianceComponentRow[];
+  total: VarianceComponentRow;
+}
+
 export interface ReportSummary {
   totalProductionUSD: string;
   totalCollectionsUSD: string;
@@ -558,6 +590,9 @@ export interface ReportSummary {
   totalProfitUSD: string;
   totalInventoryValuationUSD?: string;
   totalEstimatedPlanCostUSD?: string;
+  totalEstimatedFromCostEstimatorUSD?: string;
+  costEstimateCount?: number;
+  draftExecutionCount?: number;
   incompleteSnapshotCount?: number;
 }
 

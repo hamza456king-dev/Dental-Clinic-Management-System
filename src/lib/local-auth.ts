@@ -1,21 +1,67 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { readOptionalEnvValue } from './env.ts';
 
-// Session signing secret read strictly from env.
-// In production, JWT_SECRET is mandatory (fail-fast) so sessions do not silently invalidate on restart.
+// Session signing secret read strictly from env, or persisted per-DATA_DIR as a 32-byte CSPRNG secret (mode 0o600).
+// Set REQUIRE_ENV_JWT_SECRET=true to fail fast when JWT_SECRET env var is missing in production.
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+let cachedDataDirSecret: { dir: string; secret: string } | null = null;
+
+function loadOrCreatePersistedJwtSecret(dataDir: string): string {
+  const resolvedDir = path.resolve(dataDir);
+  if (cachedDataDirSecret && cachedDataDirSecret.dir === resolvedDir) {
+    return cachedDataDirSecret.secret;
+  }
+  const secretPath = path.join(resolvedDir, '.jwt_secret');
+  fs.mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(secretPath)) {
+    const existing = fs.readFileSync(secretPath, 'utf8').trim();
+    if (existing.length >= 32) {
+      cachedDataDirSecret = { dir: resolvedDir, secret: existing };
+      return existing;
+    }
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    const fd = fs.openSync(secretPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, generated, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    cachedDataDirSecret = { dir: resolvedDir, secret: generated };
+    return generated;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST' && fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf8').trim();
+      if (existing.length >= 32) {
+        cachedDataDirSecret = { dir: resolvedDir, secret: existing };
+        return existing;
+      }
+    }
+    return EPHEMERAL_SECRET;
+  }
+}
 
 export function resolveJwtSecret(env: NodeJS.ProcessEnv = process.env): string {
-  const configured = env['JWT_SECRET']?.trim();
+  const configured = readOptionalEnvValue(env['JWT_SECRET']);
   if (configured) {
     if (configured.length < 16) {
       throw new Error('WEAK_JWT_SECRET: JWT_SECRET must be at least 16 characters long.');
     }
     return configured;
   }
-  if (env['NODE_ENV'] === 'production' && env['ALLOW_EPHEMERAL_JWT_SECRET'] !== 'true') {
-    throw new Error(
-      'MISSING_JWT_SECRET: JWT_SECRET environment variable is required in production to prevent silent session invalidation.',
-    );
+  if (env['NODE_ENV'] === 'production') {
+    if (env['REQUIRE_ENV_JWT_SECRET'] === 'true') {
+      throw new Error(
+        'MISSING_JWT_SECRET: JWT_SECRET environment variable is required when REQUIRE_ENV_JWT_SECRET=true.',
+      );
+    }
+    if (env['ALLOW_EPHEMERAL_JWT_SECRET'] !== 'true') {
+      const dataDir = env['DATA_DIR'] || path.join(process.cwd(), 'data');
+      return loadOrCreatePersistedJwtSecret(dataDir);
+    }
   }
   return EPHEMERAL_SECRET;
 }

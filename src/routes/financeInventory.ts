@@ -7,10 +7,12 @@ import {
   cashAccounts,
   cashLedgerEntries,
   cashShiftClosings,
+  costEstimates,
   costSnapshots,
   creditNotes,
   exchangeRates,
   expenses,
+  fxRateSnapshots,
   goodsReceipts,
   idempotencyKeys,
   invoiceLines,
@@ -29,9 +31,38 @@ import {
   suppliers,
   treatmentPlanItems,
 } from '../db/schema.ts';
-import { requireAuth, requirePermission, type AuthRequest } from '../middleware/auth.ts';
-import { captureFxSnapshot, computeLotUnitCost, recordAuditLog } from '../services/costing.ts';
-import { addDec, cmpDec, divDec, mulDec, subDec, sumDec } from '../lib/decimal.ts';
+import { hasPermission, requireAuth, requirePermission, type AuthRequest } from '../middleware/auth.ts';
+import {
+  captureFxSnapshot,
+  computeLotUnitCost,
+  convertAmountWithFx,
+  extractCanonicalDivisorFromSource,
+  markExpiredLots,
+  recordAuditLog,
+  reuseOrCaptureFxSnapshot,
+} from '../services/costing.ts';
+import {
+  addDec,
+  calculateMarginPercent,
+  cmpDec,
+  divDec,
+  formatDecimalString,
+  formatFxRateDisplay,
+  formatPlainCurrency,
+  mulDec,
+  normalizeCurrencyDb,
+  roundCurrency,
+  subDec,
+  sumDec,
+} from '../lib/decimal.ts';
+import {
+  getLocalTodayDateStr,
+  isNonNegativeDecimalString,
+  isValidPhone,
+  isWithinLength,
+  stripInternalUuids,
+  TEXT_LIMITS,
+} from '../lib/validation.ts';
 
 export const financeInventoryRouter = Router();
 financeInventoryRouter.use(requireAuth);
@@ -94,6 +125,7 @@ async function resolveExistingIdempotencyKey(
 financeInventoryRouter.get('/inventory', requirePermission('inventory:read'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    markExpiredLots(clinicId);
     const materialList = await db.select().from(materials).where(eq(materials.clinicId, clinicId)).orderBy(asc(materials.name));
     const lotList = await db.select().from(lots).where(eq(lots.clinicId, clinicId)).orderBy(asc(lots.expiryDate));
     const movements = await db
@@ -115,9 +147,18 @@ financeInventoryRouter.get('/inventory', requirePermission('inventory:read'), as
       .where(eq(goodsReceipts.clinicId, clinicId))
       .orderBy(desc(goodsReceipts.createdAt));
     const locations = await db.select().from(stockLocations).where(eq(stockLocations.clinicId, clinicId));
+    const snapRows = await db.select().from(fxRateSnapshots).where(eq(fxRateSnapshots.clinicId, clinicId));
+    const activeRates = await db
+      .select()
+      .from(exchangeRates)
+      .where(and(eq(exchangeRates.clinicId, clinicId), eq(exchangeRates.isActive, true)));
+    const snapMap = new Map(snapRows.map((s) => [s.id, s]));
+    const activeUsdSyp = activeRates.find((r) => r.fromCurrency === 'USD' && r.toCurrency === 'SYP')?.rate ?? null;
 
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const in30Days = new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10);
+    const todayStr = getLocalTodayDateStr();
+    const soonDate = new Date();
+    soonDate.setDate(soonDate.getDate() + 30);
+    const in30Days = `${soonDate.getFullYear()}-${String(soonDate.getMonth() + 1).padStart(2, '0')}-${String(soonDate.getDate()).padStart(2, '0')}`;
 
     const enrichedMaterials = materialList.map((m) => {
       const mLots = lotList.filter((l) => l.materialId === m.id);
@@ -143,17 +184,42 @@ financeInventoryRouter.get('/inventory', requirePermission('inventory:read'), as
       };
     });
 
+    const enrichedPOs = poList.map((po) => {
+      const snap = po.fxSnapshotId ? snapMap.get(po.fxSnapshotId) : undefined;
+      let fxRateApplied: string | null = null;
+      let fxRateLabel: string | null = null;
+      if (po.currencyCode === 'USD') {
+        fxRateApplied = '1';
+        fxRateLabel = '1 USD = 1 USD';
+      } else {
+        const canonical = extractCanonicalDivisorFromSource(snap?.source);
+        if (canonical && cmpDec(canonical, '0') > 0) {
+          fxRateApplied = canonical;
+        } else if (cmpDec(po.reportingTotal, '0') > 0 && cmpDec(po.totalAmount, '0') > 0) {
+          fxRateApplied = divDec(po.totalAmount, po.reportingTotal, 2);
+        } else if (po.currencyCode === 'SYP' && activeUsdSyp) {
+          fxRateApplied = activeUsdSyp;
+        }
+        if (fxRateApplied) {
+          fxRateLabel = `1 USD = ${formatFxRateDisplay(fxRateApplied)} ${po.currencyCode}`;
+        }
+      }
+      return {
+        ...po,
+        fxRateApplied,
+        fxRateLabel,
+        lines: poLines.filter((l) => l.purchaseInvoiceId === po.id),
+        receipt: receipts.find((r) => r.purchaseInvoiceId === po.id) ?? null,
+      };
+    });
+
     res.json({
       materials: enrichedMaterials,
       lots: lotList,
       movements,
       suppliers: supplierList,
       locations,
-      purchaseInvoices: poList.map((po) => ({
-        ...po,
-        lines: poLines.filter((l) => l.purchaseInvoiceId === po.id),
-        receipt: receipts.find((r) => r.purchaseInvoiceId === po.id) ?? null,
-      })),
+      purchaseInvoices: enrichedPOs,
     });
   } catch (error) {
     console.error('Load inventory failed:', error);
@@ -164,57 +230,123 @@ financeInventoryRouter.get('/inventory', requirePermission('inventory:read'), as
 financeInventoryRouter.post('/materials', requirePermission('inventory:manage'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    const optionalKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
     const { sku, name, nameAr, category, baseUnitCode, minStockLevel } = req.body as Record<string, string>;
-    if (!sku || !nameAr || !baseUnitCode) {
-      res.status(400).json({ error: 'SKU, nameAr, and baseUnitCode are required' });
+    if (!sku?.trim() || !nameAr?.trim() || !baseUnitCode?.trim()) {
+      res.status(400).json({ error: 'رمز المادة واسمها والوحدة الأساسية مطلوبة.' });
+      return;
+    }
+    if (!isWithinLength(nameAr, TEXT_LIMITS.shortName) || !isWithinLength(sku, 64)) {
+      res.status(400).json({ error: 'طول النص يتجاوز الحد المسموح.' });
+      return;
+    }
+    if (minStockLevel !== undefined && minStockLevel !== '' && !isNonNegativeDecimalString(minStockLevel, true)) {
+      res.status(400).json({ error: 'NEGATIVE_AMOUNT:الحد الأدنى للمخزون يجب أن يكون رقماً موجباً أو صفراً.' });
       return;
     }
 
-    const [created] = await db
-      .insert(materials)
-      .values({
-        clinicId,
-        sku,
-        name: name || nameAr,
-        nameAr,
-        category: category || 'restorative',
-        baseUnitCode,
-        minStockLevel: minStockLevel || '5.0000',
-      })
-      .returning();
+    const endpoint = '/api/v1/materials';
+    const requestHash = hashIdempotencyPayload(endpoint, { sku, name, nameAr, category, baseUnitCode, minStockLevel });
+    const outcome = await withTx(async (tx) => {
+      if (optionalKey) {
+        const replay = await resolveExistingIdempotencyKey(tx, { clinicId, key: optionalKey, endpoint, requestHash });
+        if (replay) return replay;
+      }
+      const [created] = await tx
+        .insert(materials)
+        .values({
+          clinicId,
+          sku: sku.trim(),
+          name: (name || nameAr).trim(),
+          nameAr: nameAr.trim(),
+          category: category || 'restorative',
+          baseUnitCode: baseUnitCode.trim(),
+          minStockLevel: minStockLevel || '5.0000',
+        })
+        .returning();
+      const body = { material: created };
+      if (optionalKey) {
+        await tx.insert(idempotencyKeys).values({
+          clinicId,
+          key: optionalKey,
+          endpoint,
+          requestHash,
+          statusCode: 201,
+          responseBody: body,
+        });
+      }
+      return { statusCode: 201, responseBody: body };
+    });
 
-    res.status(201).json({ material: created });
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('IDEMPOTENCY_CONFLICT:')) {
+      res.status(409).json({ error: error.message.replace('IDEMPOTENCY_CONFLICT:', '') });
+      return;
+    }
     console.error('Create material failed:', error);
-    res.status(500).json({ error: 'Failed to create material.' });
+    res.status(500).json({ error: 'تعذر إضافة المادة الجديدة.' });
   }
 });
 
 financeInventoryRouter.post('/suppliers', requirePermission('purchasing:manage'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    const optionalKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
     const { name, nameAr, phone, email, address } = req.body as Record<string, string>;
     if (!nameAr?.trim()) {
-      res.status(400).json({ error: 'Supplier name (Arabic) is required' });
+      res.status(400).json({ error: 'اسم المورد مطلوب.' });
+      return;
+    }
+    if (phone?.trim() && !isValidPhone(phone)) {
+      res.status(400).json({ error: 'INVALID_PHONE:رقم هاتف المورد غير صالح.' });
+      return;
+    }
+    if (!isWithinLength(nameAr, TEXT_LIMITS.shortName) || !isWithinLength(address, TEXT_LIMITS.address)) {
+      res.status(400).json({ error: 'طول النص يتجاوز الحد المسموح.' });
       return;
     }
 
-    const [created] = await db
-      .insert(suppliers)
-      .values({
-        clinicId,
-        name: (name || nameAr).trim(),
-        nameAr: nameAr.trim(),
-        phone: phone?.trim() || null,
-        email: email?.trim() || null,
-        address: address?.trim() || null,
-      })
-      .returning();
+    const endpoint = '/api/v1/suppliers';
+    const requestHash = hashIdempotencyPayload(endpoint, { name, nameAr, phone, email, address });
+    const outcome = await withTx(async (tx) => {
+      if (optionalKey) {
+        const replay = await resolveExistingIdempotencyKey(tx, { clinicId, key: optionalKey, endpoint, requestHash });
+        if (replay) return replay;
+      }
+      const [created] = await tx
+        .insert(suppliers)
+        .values({
+          clinicId,
+          name: (name || nameAr).trim(),
+          nameAr: nameAr.trim(),
+          phone: phone?.trim() || null,
+          email: email?.trim() || null,
+          address: address?.trim() || null,
+        })
+        .returning();
+      const body = { supplier: created };
+      if (optionalKey) {
+        await tx.insert(idempotencyKeys).values({
+          clinicId,
+          key: optionalKey,
+          endpoint,
+          requestHash,
+          statusCode: 201,
+          responseBody: body,
+        });
+      }
+      return { statusCode: 201, responseBody: body };
+    });
 
-    res.status(201).json({ supplier: created });
+    res.status(outcome.statusCode).json(outcome.responseBody);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('IDEMPOTENCY_CONFLICT:')) {
+      res.status(409).json({ error: error.message.replace('IDEMPOTENCY_CONFLICT:', '') });
+      return;
+    }
     console.error('Create supplier failed:', error);
-    res.status(500).json({ error: 'Failed to create supplier.' });
+    res.status(500).json({ error: 'تعذر إضافة المورد.' });
   }
 });
 
@@ -266,25 +398,28 @@ financeInventoryRouter.post('/purchase-invoices', requirePermission('purchasing:
         }
       }
 
-      const fx = await captureFxSnapshot(tx, clinicId, currencyCode || 'USD', 'USD');
+      for (const l of lines) { if (!l.expiryDate || Number.isNaN(Date.parse(l.expiryDate))) { throw new Error('VALIDATION:تاريخ انتهاء الصلاحية إلزامي وصالح لكل بند شراء'); } }
+    const poCurrency = (currencyCode || 'USD').toUpperCase();
+      const fx = await captureFxSnapshot(tx, clinicId, poCurrency, 'USD');
       if (!fx) {
-        throw new Error(`MISSING_FX: لا يوجد سعر صرف نشط للعملة ${currencyCode}`);
+        throw new Error(`MISSING_FX: لا يوجد سعر صرف نشط للعملة ${poCurrency}`);
       }
 
       let subtotal = '0.0000';
       const preparedLines = lines.map((l) => {
         const totalBase = mulDec(l.quantityPacks, l.baseUnitsPerPack, 4);
         const gross = mulDec(l.quantityPacks, l.unitPricePerPack, 4);
-        const disc = l.lineDiscount || '0.0000';
-        const lineTotal = subDec(gross, disc, 4);
+        const disc = normalizeCurrencyDb(l.lineDiscount || '0', poCurrency);
+        const lineTotal = normalizeCurrencyDb(subDec(gross, disc, 4), poCurrency);
         subtotal = addDec(subtotal, lineTotal, 4);
         return { ...l, totalBase, lineDiscount: disc, lineTotal };
       });
+      subtotal = normalizeCurrencyDb(subtotal, poCurrency);
 
-      const invDiscount = discountAmount || '0.0000';
-      const extraCost = shippingAndTax || '0.0000';
-      const totalAmount = addDec(subDec(subtotal, invDiscount, 4), extraCost, 4);
-      const reportingTotal = mulDec(totalAmount, fx.rate, 4);
+      const invDiscount = normalizeCurrencyDb(discountAmount || '0', poCurrency);
+      const extraCost = normalizeCurrencyDb(shippingAndTax || '0', poCurrency);
+      const totalAmount = normalizeCurrencyDb(addDec(subDec(subtotal, invDiscount, 4), extraCost, 4), poCurrency);
+      const reportingTotal = convertAmountWithFx(totalAmount, fx, 'USD', true);
 
       const [po] = await tx
         .insert(purchaseInvoices)
@@ -294,7 +429,7 @@ financeInventoryRouter.post('/purchase-invoices', requirePermission('purchasing:
           supplierId,
           invoiceNumber,
           invoiceDate: invoiceDate || new Date().toISOString().slice(0, 10),
-          currencyCode: currencyCode || 'USD',
+          currencyCode: poCurrency,
           fxSnapshotId: fx.snapshotId,
           subtotal,
           discountAmount: invDiscount,
@@ -350,7 +485,19 @@ financeInventoryRouter.post('/purchase-invoices', requirePermission('purchasing:
         afterState: { po, receipt },
       });
 
-      return { po, receipt };
+      return {
+        po: {
+          ...po,
+          fxRateApplied: fx.displayRate,
+          fxRateLabel: fx.rateLabel,
+        },
+        receipt,
+        fxInfo: {
+          rateLabel: fx.rateLabel,
+          displayRate: fx.displayRate,
+          operation: fx.operation,
+        },
+      };
     });
 
     res.status(201).json(result);
@@ -404,7 +551,9 @@ financeInventoryRouter.post(
             ),
           );
 
-        const fx = await captureFxSnapshot(tx, clinicId, po.currencyCode, 'USD');
+        // Reuse the Purchase Invoice's exact FX snapshot so stock lot valuation & unit cost
+        // remain 100% consistent with the recorded purchase invoice total.
+        const fx = await reuseOrCaptureFxSnapshot(tx, clinicId, po.fxSnapshotId, po.currencyCode, 'USD');
         if (!fx) throw new Error('Missing FX rate for goods receipt');
 
         const lotsResult = [];
@@ -415,7 +564,12 @@ financeInventoryRouter.post(
             lineDiscount: '0.0000', // lineTotal already subtracted lineDiscount
             totalBaseUnits: line.totalBaseUnits,
           });
-          const unitCostReporting = mulDec(unitCostOriginal, fx.rate, 6);
+          const netLineOriginal = addDec(line.lineTotal, line.allocatedExtraCost, 6);
+          const lineTotalReporting =
+            lines.length === 1 && cmpDec(po.discountAmount, '0') === 0
+              ? po.reportingTotal
+              : convertAmountWithFx(netLineOriginal, fx, 'USD', true);
+          const unitCostReporting = divDec(lineTotalReporting, line.totalBaseUnits, 6);
 
           const [newLot] = await tx
             .insert(lots)
@@ -449,7 +603,7 @@ financeInventoryRouter.post(
             movementType: 'receipt',
             quantityBase: line.totalBaseUnits,
             unitCostReporting,
-            totalCostReporting: mulDec(line.totalBaseUnits, unitCostReporting, 4),
+            totalCostReporting: normalizeCurrencyDb(lineTotalReporting, 'USD'),
             referenceType: 'goods_receipt',
             referenceId: gr.id,
             reason: `Approved receipt ${gr.receiptNumber}`,
@@ -685,39 +839,66 @@ financeInventoryRouter.get('/finance', requirePermission('finance:read'), async 
       .from(payments)
       .where(eq(payments.clinicId, clinicId))
       .orderBy(desc(payments.receivedAt));
-    const credits = await db
-      .select()
-      .from(creditNotes)
-      .where(eq(creditNotes.clinicId, clinicId))
-      .orderBy(desc(creditNotes.createdAt));
-    const refundList = await db
-      .select()
-      .from(refunds)
-      .where(eq(refunds.clinicId, clinicId))
-      .orderBy(desc(refunds.processedAt));
-    const expenseList = await db
-      .select()
-      .from(expenses)
-      .where(eq(expenses.clinicId, clinicId))
-      .orderBy(desc(expenses.createdAt));
+    const canViewFullFinance = hasPermission(req, 'reports:view') || hasPermission(req, 'finance:fx');
+    const credits = canViewFullFinance
+      ? await db
+          .select()
+          .from(creditNotes)
+          .where(eq(creditNotes.clinicId, clinicId))
+          .orderBy(desc(creditNotes.createdAt))
+      : [];
+    const refundList = canViewFullFinance
+      ? await db
+          .select()
+          .from(refunds)
+          .where(eq(refunds.clinicId, clinicId))
+          .orderBy(desc(refunds.processedAt))
+      : [];
+    const expenseList = canViewFullFinance
+      ? await db
+          .select()
+          .from(expenses)
+          .where(eq(expenses.clinicId, clinicId))
+          .orderBy(desc(expenses.createdAt))
+      : [];
     const accounts = await db.select().from(cashAccounts).where(eq(cashAccounts.clinicId, clinicId));
-    const rates = await db
-      .select()
-      .from(exchangeRates)
-      .where(eq(exchangeRates.clinicId, clinicId))
-      .orderBy(desc(exchangeRates.effectiveAt));
-    const ledger = await db
-      .select()
-      .from(cashLedgerEntries)
-      .where(eq(cashLedgerEntries.clinicId, clinicId))
-      .orderBy(desc(cashLedgerEntries.createdAt))
-      .limit(100);
-    const closings = await db
-      .select()
-      .from(cashShiftClosings)
-      .where(eq(cashShiftClosings.clinicId, clinicId))
-      .orderBy(desc(cashShiftClosings.createdAt))
-      .limit(50);
+    const rates = canViewFullFinance
+      ? await db
+          .select()
+          .from(exchangeRates)
+          .where(eq(exchangeRates.clinicId, clinicId))
+          .orderBy(desc(exchangeRates.effectiveAt))
+      : [];
+    const ledger = canViewFullFinance
+      ? await db
+          .select()
+          .from(cashLedgerEntries)
+          .where(eq(cashLedgerEntries.clinicId, clinicId))
+          .orderBy(desc(cashLedgerEntries.createdAt))
+          .limit(100)
+      : [];
+    const closings = canViewFullFinance
+      ? await db
+          .select()
+          .from(cashShiftClosings)
+          .where(eq(cashShiftClosings.clinicId, clinicId))
+          .orderBy(desc(cashShiftClosings.createdAt))
+          .limit(50)
+      : [];
+
+    const maskedAccounts = canViewFullFinance
+      ? accounts
+      : accounts.map((acc) => ({
+          id: acc.id,
+          clinicId: acc.clinicId,
+          branchId: acc.branchId,
+          name: acc.name,
+          nameAr: acc.nameAr,
+          accountType: acc.accountType,
+          currencyCode: acc.currencyCode,
+          currentBalance: null,
+          isActive: acc.isActive,
+        }));
 
     res.json({
       invoices: invoices.map((inv) => ({
@@ -728,14 +909,15 @@ financeInventoryRouter.get('/finance', requirePermission('finance:read'), async 
       creditNotes: credits,
       refunds: refundList,
       expenses: expenseList,
-      cashAccounts: accounts,
+      cashAccounts: maskedAccounts,
       exchangeRates: rates,
       cashLedger: ledger,
       cashClosings: closings,
+      canManageFinance: canViewFullFinance,
     });
   } catch (error) {
     console.error('Load finance failed:', error);
-    res.status(500).json({ error: 'Failed to load financial ledger.' });
+    res.status(500).json({ error: 'تعذر تحميل السجل المالي.' });
   }
 });
 
@@ -776,19 +958,19 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
           .from(procedureExecutions)
           .where(and(eq(procedureExecutions.id, eid), eq(procedureExecutions.clinicId, clinicId)))
           .limit(1);
-        if (!ex) throw new Error(`NOT_FOUND:Execution not found: ${eid}`);
+        if (!ex) throw new Error('NOT_FOUND:لم يتم العثور على الإجراء العلاجي المحدد.');
         // V3: execution must belong to the invoice patient
         if (ex.patientId !== patientId) {
-          throw new Error('NOT_FOUND:Execution does not belong to this patient');
+          throw new Error('NOT_FOUND:هذا الإجراء لا يتبع للمريض المحدد.');
         }
         // Reject already invoiced or non-approved executions
         if (ex.status !== 'approved') {
-          throw new Error(`CONFLICT:يُمنع إصدار فاتورة لإجراء غير معتمد أو مفوتر مسبقاً (${eid})`);
+          throw new Error('CONFLICT:يُمنع إصدار فاتورة لإجراء غير معتمد أو مفوتر مسبقاً.');
         }
         // Double-check no active invoice line already references this execution
         const existingActiveLine = sqlite
           .prepare(
-            `SELECT il.id
+            `SELECT il.id, pi.id AS invoiceId, pi.status AS invoiceStatus, pi.patient_id AS invoicePatientId
              FROM invoice_lines il
              JOIN patient_invoices pi ON pi.id = il.invoice_id
              WHERE il.clinic_id = ?
@@ -796,9 +978,10 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
                AND pi.status NOT IN ('cancelled', 'void')
              LIMIT 1`,
           )
-          .get(clinicId, eid) as { id: string } | undefined;
+          .get(clinicId, eid) as { id: string; invoiceId: string; invoiceStatus: string; invoicePatientId: string } | undefined;
+        if (existingActiveLine && existingActiveLine.invoiceStatus === 'draft' && existingActiveLine.invoicePatientId === patientId && uniqueExecutionIds.length === 1) { const [issuedDraft] = await tx.update(patientInvoices).set({ status: 'issued', issuedBy: req.clinicUser!.id }).where(and(eq(patientInvoices.id, existingActiveLine.invoiceId), eq(patientInvoices.clinicId, clinicId), eq(patientInvoices.status, 'draft'))).returning(); if (issuedDraft) return issuedDraft; }
         if (existingActiveLine) {
-          throw new Error(`CONFLICT:هذا الإجراء مرتبط بفاتورة فعالة مسبقاً (${eid})`);
+          throw new Error('CONFLICT:هذا الإجراء مرتبط بفاتورة فعالة مسبقاً.');
         }
         execs.push(ex);
       }
@@ -816,11 +999,14 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
       const fx = await captureFxSnapshot(tx, clinicId, invCurrency, 'USD');
       if (!fx) throw new Error(`Missing FX rate for ${invCurrency}`);
 
-      const subtotal = sumDec(
-        execs.map((e) => e.agreedPrice),
-        4,
+      const subtotal = normalizeCurrencyDb(
+        sumDec(
+          execs.map((e) => e.agreedPrice),
+          4,
+        ),
+        invCurrency,
       );
-      const disc = discountAmount || '0.0000';
+      const disc = normalizeCurrencyDb(discountAmount || '0', invCurrency);
       // V2: enforce 0 <= discount <= subtotal
       if (cmpDec(disc, '0') < 0) {
         throw new Error('VALIDATION:قيمة الخصم لا يمكن أن تكون سالبة');
@@ -829,10 +1015,14 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
         throw new Error('VALIDATION:قيمة الخصم لا يمكن أن تتجاوز المجموع الفرعي للفاتورة');
       }
 
-      const totalAmount = subDec(subtotal, disc, 4);
-      const reportingTotal = mulDec(totalAmount, fx.rate, 4);
+      const totalAmount = normalizeCurrencyDb(subDec(subtotal, disc, 4), invCurrency);
+      const reportingTotal = convertAmountWithFx(totalAmount, fx, 'USD', true);
 
-      const invNum = `INV-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
+      const countRow = sqlite
+        .prepare('SELECT count(*) AS cnt FROM patient_invoices WHERE clinic_id = ?')
+        .get(clinicId) as { cnt: number };
+      const nextSeq = Number(countRow?.cnt || 0) + 1;
+      const invNum = `INV-${new Date().getFullYear()}-${String(nextSeq).padStart(4, '0')}`;
 
       const [inv] = await tx
         .insert(patientInvoices)
@@ -889,19 +1079,164 @@ financeInventoryRouter.post('/invoices', requirePermission('finance:invoice'), a
     res.status(201).json({ invoice });
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
-      res.status(404).json({ error: error.message.replace('NOT_FOUND:', '') });
+      res.status(404).json({ error: stripInternalUuids(error.message.replace('NOT_FOUND:', '')) });
       return;
     }
     if (error instanceof Error && error.message.startsWith('CONFLICT:')) {
-      res.status(409).json({ error: error.message.replace('CONFLICT:', '') });
+      res.status(409).json({ error: stripInternalUuids(error.message.replace('CONFLICT:', '')) });
       return;
     }
     if (error instanceof Error && error.message.startsWith('VALIDATION:')) {
-      res.status(400).json({ error: error.message.replace('VALIDATION:', '') });
+      res.status(400).json({ error: stripInternalUuids(error.message.replace('VALIDATION:', '')) });
       return;
     }
     console.error('Issue invoice failed:', error);
-    res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to issue invoice.' });
+    res.status(400).json({ error: stripInternalUuids(error instanceof Error ? error.message : 'تعذر إصدار الفاتورة.') });
+  }
+});
+
+// Audited Idempotent Invoice Cancellation / Void (Allowed ONLY when paidAmount == 0; NEVER reverses FEFO stock silently)
+financeInventoryRouter.post('/invoices/:id/cancel', requirePermission('finance:fx'), async (req: AuthRequest, res) => {
+  try {
+    const clinicId = req.clinicId!;
+    const invoiceId = String(req.params.id);
+    const endpoint = `/api/v1/invoices/${invoiceId}/cancel`;
+    const idempotencyKey = requireIdempotencyKeyHeader(req.header('Idempotency-Key'));
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'مفتاح منع التكرار (Idempotency-Key) مطلوب لإلغاء الفاتورة.' });
+      return;
+    }
+
+    const { reason } = (req.body || {}) as { reason?: string };
+    const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
+    if (!trimmedReason) {
+      res.status(400).json({ error: 'سبب إلغاء الفاتورة إلزامي للتدقيق المحاسبي.' });
+      return;
+    }
+    if (!isWithinLength(trimmedReason, TEXT_LIMITS.reason)) {
+      res.status(400).json({ error: 'طول سبب الإلغاء يتجاوز الحد المسموح.' });
+      return;
+    }
+
+    const requestHash = hashIdempotencyPayload(endpoint, { invoiceId, reason: trimmedReason });
+
+    const outcome = await withTx(async (tx) => {
+      const replay = await resolveExistingIdempotencyKey(tx, {
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+      });
+      if (replay) return replay;
+
+      const [inv] = await tx
+        .select()
+        .from(patientInvoices)
+        .where(and(eq(patientInvoices.id, invoiceId), eq(patientInvoices.clinicId, clinicId)))
+        .limit(1);
+
+      if (!inv) {
+        throw new Error('NOT_FOUND:لم يتم العثور على الفاتورة المحددة.');
+      }
+
+      if (inv.status === 'void' || inv.status === 'cancelled') {
+        throw new Error('CONFLICT:INVOICE_ALREADY_VOID:هذه الفاتورة ملغاة مسبقاً ولا يمكن إلغاؤها مرتين.');
+      }
+
+      const normalizedPaid = normalizeCurrencyDb(inv.paidAmount, inv.currencyCode);
+      const invPayments = await tx
+        .select({ amount: payments.amount, currencyCode: payments.currencyCode })
+        .from(payments)
+        .where(and(eq(payments.clinicId, clinicId), eq(payments.invoiceId, inv.id)));
+      const invRefunds = await tx
+        .select({ amount: refunds.amount })
+        .from(refunds)
+        .where(and(eq(refunds.clinicId, clinicId), eq(refunds.invoiceId, inv.id)));
+
+      const sameCurrencyPaid = sumDec(
+        invPayments.filter((p) => p.currencyCode === inv.currencyCode).map((p) => p.amount),
+        4,
+      );
+      const totalRefunded = sumDec(invRefunds.map((r) => r.amount), 4);
+      const netSameCurrPaid = subDec(sameCurrencyPaid, totalRefunded, 4);
+
+      if (
+        cmpDec(normalizedPaid, '0') > 0 ||
+        (invPayments.every((p) => p.currencyCode === inv.currencyCode) && cmpDec(netSameCurrPaid, '0') > 0)
+      ) {
+        const displayPaid = cmpDec(normalizedPaid, '0') > 0 ? normalizedPaid : netSameCurrPaid;
+        throw new Error(
+          `CONFLICT:INVOICE_HAS_PAYMENTS:لا يمكن إلغاء الفاتورة لأنها تحتوي على مبالغ مدفوعة (${formatPlainCurrency(displayPaid, inv.currencyCode)} من أصل ${formatPlainCurrency(inv.totalAmount, inv.currencyCode)}، المتبقي ${formatPlainCurrency(inv.balanceDue, inv.currencyCode)}). يرجى استرداد المبلغ المدفوع أو تسويته أولاً.`,
+        );
+      }
+
+      const [updatedInv] = await tx
+        .update(patientInvoices)
+        .set({
+          status: 'void',
+          balanceDue: '0.0000',
+        })
+        .where(and(eq(patientInvoices.id, inv.id), eq(patientInvoices.clinicId, clinicId)))
+        .returning();
+
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'INVOICE_CANCELLED',
+        entityType: 'patient_invoice',
+        entityId: inv.id,
+        beforeState: {
+          invoiceNumber: inv.invoiceNumber,
+          status: inv.status,
+          totalAmount: inv.totalAmount,
+          paidAmount: inv.paidAmount,
+          balanceDue: inv.balanceDue,
+        },
+        afterState: {
+          invoiceNumber: updatedInv.invoiceNumber,
+          status: updatedInv.status,
+          totalAmount: updatedInv.totalAmount,
+          paidAmount: updatedInv.paidAmount,
+          balanceDue: updatedInv.balanceDue,
+          inventoryReversalPerformed: false,
+        },
+        reason: trimmedReason,
+      });
+
+      const body = { invoice: updatedInv };
+      await tx.insert(idempotencyKeys).values({
+        clinicId,
+        key: idempotencyKey,
+        endpoint,
+        requestHash,
+        statusCode: 200,
+        responseBody: body,
+      });
+
+      return { statusCode: 200, responseBody: body };
+    });
+
+    res.status(outcome.statusCode).json(outcome.responseBody);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+      res.status(404).json({ error: stripInternalUuids(error.message.replace('NOT_FOUND:', '')) });
+      return;
+    }
+    if (error instanceof Error && (error.message.startsWith('CONFLICT:') || error.message.startsWith('IDEMPOTENCY_CONFLICT:'))) {
+      res.status(409).json({
+        error: stripInternalUuids(
+          error.message.replace(/^(?:CONFLICT:|IDEMPOTENCY_CONFLICT:)(?:[A-Z_]+:)?/, ''),
+        ),
+      });
+      return;
+    }
+    if (isIdempotencyUniqueError(error)) {
+      res.status(409).json({ error: 'تعارض في مفتاح منع التكرار. يرجى إعادة المحاولة.' });
+      return;
+    }
+    console.error('Cancel invoice failed:', error);
+    res.status(400).json({ error: stripInternalUuids(error instanceof Error ? error.message : 'تعذر إلغاء الفاتورة.') });
   }
 });
 
@@ -969,19 +1304,27 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
       const fx = await captureFxSnapshot(tx, clinicId, account.currencyCode, 'USD');
       if (!fx) throw new Error(`Missing FX rate for ${account.currencyCode}`);
 
+      const normalizedAmount = normalizeCurrencyDb(amount, account.currencyCode);
+      if (cmpDec(normalizedAmount, '0') <= 0) {
+        throw new Error('VALIDATION:يجب أن يكون مبلغ الدفعة أكبر من الصفر وفق دقة العملة');
+      }
+
       // Convert payment into invoice currency if cash account currency differs from invoice currency
-      let creditToInvoiceAmount = amount;
+      let creditToInvoiceAmount = normalizedAmount;
       if (account.currencyCode !== inv.currencyCode) {
         const crossFx = await captureFxSnapshot(tx, clinicId, account.currencyCode, inv.currencyCode);
         if (!crossFx) throw new Error(`Missing FX rate between ${account.currencyCode} and ${inv.currencyCode}`);
-        creditToInvoiceAmount = mulDec(amount, crossFx.rate, 4);
+        creditToInvoiceAmount = convertAmountWithFx(normalizedAmount, crossFx, inv.currencyCode, true);
       }
 
-      if (cmpDec(creditToInvoiceAmount, inv.balanceDue) > 0) {
-        throw new Error(`المبلغ المدفوع يتجاوز الرصيد المتبقي على الفاتورة (${inv.balanceDue} ${inv.currencyCode})`);
+      const effectiveBalanceDue = normalizeCurrencyDb(inv.balanceDue, inv.currencyCode);
+      if (cmpDec(creditToInvoiceAmount, effectiveBalanceDue) > 0) {
+        throw new Error(
+          `OVERPAYMENT:المبلغ المدفوع (${formatPlainCurrency(creditToInvoiceAmount, inv.currencyCode)}) يتجاوز الرصيد المتبقي على الفاتورة (${formatPlainCurrency(inv.balanceDue, inv.currencyCode)})`,
+        );
       }
 
-      const reportingAmount = mulDec(amount, fx.rate, 4);
+      const reportingAmount = convertAmountWithFx(normalizedAmount, fx, 'USD', true);
 
       const [pay] = await tx
         .insert(payments)
@@ -991,7 +1334,7 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
           patientId: inv.patientId,
           invoiceId: inv.id,
           cashAccountId: account.id,
-          amount,
+          amount: normalizedAmount,
           currencyCode: account.currencyCode,
           fxSnapshotId: fx.snapshotId,
           reportingAmount,
@@ -1001,8 +1344,10 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
         })
         .returning();
 
-      const newPaid = addDec(inv.paidAmount, creditToInvoiceAmount, 4);
-      const newBalance = subDec(inv.balanceDue, creditToInvoiceAmount, 4);
+      const rawNewBalance = subDec(effectiveBalanceDue, creditToInvoiceAmount, 4);
+      const newBalance = cmpDec(rawNewBalance, '0') <= 0 ? '0.0000' : normalizeCurrencyDb(rawNewBalance, inv.currencyCode);
+      const settledDelta = subDec(inv.balanceDue, newBalance, 4);
+      const newPaid = normalizeCurrencyDb(addDec(inv.paidAmount, settledDelta, 4), inv.currencyCode);
       const newStatus = cmpDec(newBalance, '0') === 0 ? 'paid' : 'partially_paid';
 
       const [updatedInv] = await tx
@@ -1011,7 +1356,7 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
         .where(eq(patientInvoices.id, inv.id))
         .returning();
 
-      const newCashBalance = addDec(account.currentBalance, amount, 4);
+      const newCashBalance = normalizeCurrencyDb(addDec(account.currentBalance, normalizedAmount, 4), account.currencyCode);
       await tx
         .update(cashAccounts)
         .set({ currentBalance: newCashBalance })
@@ -1021,7 +1366,7 @@ financeInventoryRouter.post('/payments', requirePermission('finance:payment'), a
         clinicId,
         cashAccountId: account.id,
         entryType: 'payment_in',
-        amount,
+        amount: normalizedAmount,
         currencyCode: account.currencyCode,
         fxSnapshotId: fx.snapshotId,
         reportingAmount,
@@ -1147,15 +1492,20 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
         const fx = await captureFxSnapshot(tx, clinicId, account.currencyCode, 'USD');
         if (!fx) throw new Error(`Missing FX rate for ${account.currencyCode}`);
 
-        let creditToInv = leg.amount;
+        const legAmount = normalizeCurrencyDb(leg.amount, account.currencyCode);
+        if (cmpDec(legAmount, '0') <= 0) {
+          throw new Error('Each payment leg must have a positive normalized amount');
+        }
+
+        let creditToInv = legAmount;
         if (account.currencyCode !== inv.currencyCode) {
           const crossFx = await captureFxSnapshot(tx, clinicId, account.currencyCode, inv.currencyCode);
           if (!crossFx) throw new Error(`Missing FX rate between ${account.currencyCode} and ${inv.currencyCode}`);
-          creditToInv = mulDec(leg.amount, crossFx.rate, 4);
+          creditToInv = convertAmountWithFx(legAmount, crossFx, inv.currencyCode, true);
         }
 
         totalCreditToInvoice = addDec(totalCreditToInvoice, creditToInv, 4);
-        const reportingAmount = mulDec(leg.amount, fx.rate, 4);
+        const reportingAmount = convertAmountWithFx(legAmount, fx, 'USD', true);
 
         const [pay] = await tx
           .insert(payments)
@@ -1165,7 +1515,7 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
             patientId: inv.patientId,
             invoiceId: inv.id,
             cashAccountId: account.id,
-            amount: leg.amount,
+            amount: legAmount,
             currencyCode: account.currencyCode,
             fxSnapshotId: fx.snapshotId,
             reportingAmount,
@@ -1177,14 +1527,14 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
 
         await tx
           .update(cashAccounts)
-          .set({ currentBalance: addDec(account.currentBalance, leg.amount, 4) })
+          .set({ currentBalance: normalizeCurrencyDb(addDec(account.currentBalance, legAmount, 4), account.currencyCode) })
           .where(eq(cashAccounts.id, account.id));
 
         await tx.insert(cashLedgerEntries).values({
           clinicId,
           cashAccountId: account.id,
           entryType: 'payment_in',
-          amount: leg.amount,
+          amount: legAmount,
           currencyCode: account.currencyCode,
           fxSnapshotId: fx.snapshotId,
           reportingAmount,
@@ -1196,12 +1546,17 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
         createdPayments.push(pay);
       }
 
-      if (cmpDec(totalCreditToInvoice, inv.balanceDue) > 0) {
-        throw new Error(`إجمالي الدفعات المحولة (${totalCreditToInvoice} ${inv.currencyCode}) يتجاوز المتبقي (${inv.balanceDue} ${inv.currencyCode})`);
+      const effectiveBalanceDue = normalizeCurrencyDb(inv.balanceDue, inv.currencyCode);
+      if (cmpDec(totalCreditToInvoice, effectiveBalanceDue) > 0) {
+        throw new Error(
+          `OVERPAYMENT:إجمالي الدفعات المحولة (${formatPlainCurrency(totalCreditToInvoice, inv.currencyCode)}) يتجاوز المتبقي (${formatPlainCurrency(inv.balanceDue, inv.currencyCode)})`,
+        );
       }
 
-      const newPaid = addDec(inv.paidAmount, totalCreditToInvoice, 4);
-      const newBalance = subDec(inv.balanceDue, totalCreditToInvoice, 4);
+      const rawNewBalance = subDec(effectiveBalanceDue, totalCreditToInvoice, 4);
+      const newBalance = cmpDec(rawNewBalance, '0') <= 0 ? '0.0000' : normalizeCurrencyDb(rawNewBalance, inv.currencyCode);
+      const settledDelta = subDec(inv.balanceDue, newBalance, 4);
+      const newPaid = normalizeCurrencyDb(addDec(inv.paidAmount, settledDelta, 4), inv.currencyCode);
       const newStatus = cmpDec(newBalance, '0') === 0 ? 'paid' : 'partially_paid';
 
       const [updatedInv] = await tx
@@ -1253,7 +1608,7 @@ financeInventoryRouter.post('/payments/multi', requirePermission('finance:paymen
 });
 
 // Credit Note (Reduces net revenue & invoice balance WITHOUT moving cash!)
-financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'), async (req: AuthRequest, res) => {
+financeInventoryRouter.post('/credit-notes', requirePermission('finance:fx'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
     const endpoint = '/api/v1/credit-notes';
@@ -1292,14 +1647,18 @@ financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'
       if (inv.status === 'cancelled' || inv.status === 'void') {
         throw new Error('CONFLICT:لا يمكن إصدار إشعار دائن على فاتورة ملغاة');
       }
-      if (cmpDec(amount, inv.balanceDue) > 0) {
-        throw new Error(`VALIDATION:قيمة الإشعار الدائن (${amount}) تتجاوز الرصيد المتبقي (${inv.balanceDue})`);
+      const normalizedCredit = normalizeCurrencyDb(amount, inv.currencyCode);
+      const effectiveBalanceDue = normalizeCurrencyDb(inv.balanceDue, inv.currencyCode);
+      if (cmpDec(normalizedCredit, effectiveBalanceDue) > 0) {
+        throw new Error(
+          `VALIDATION:قيمة الإشعار الدائن (${formatPlainCurrency(normalizedCredit, inv.currencyCode)}) تتجاوز الرصيد المتبقي (${formatPlainCurrency(inv.balanceDue, inv.currencyCode)})`,
+        );
       }
 
       const fx = await captureFxSnapshot(tx, clinicId, inv.currencyCode, 'USD');
       if (!fx) throw new Error('Missing FX rate');
 
-      const reportingAmount = mulDec(amount, fx.rate, 4);
+      const reportingAmount = convertAmountWithFx(normalizedCredit, fx, 'USD', true);
       const creditNum = `CN-${String(Date.now()).slice(-5)}`;
 
       const [created] = await tx
@@ -1309,7 +1668,7 @@ financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'
           invoiceId: inv.id,
           patientId: inv.patientId,
           creditNumber: creditNum,
-          amount,
+          amount: normalizedCredit,
           currencyCode: inv.currencyCode,
           fxSnapshotId: fx.snapshotId,
           reportingAmount,
@@ -1318,16 +1677,17 @@ financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'
         })
         .returning();
 
-      const newCreditTotal = addDec(inv.creditNoteTotal, amount, 4);
-      const newTotal = subDec(inv.totalAmount, amount, 4);
-      const newBalance = subDec(inv.balanceDue, amount, 4);
+      const newCreditTotal = normalizeCurrencyDb(addDec(inv.creditNoteTotal, normalizedCredit, 4), inv.currencyCode);
+      const newTotal = normalizeCurrencyDb(subDec(inv.totalAmount, normalizedCredit, 4), inv.currencyCode);
+      const rawBalance = subDec(effectiveBalanceDue, normalizedCredit, 4);
+      const newBalance = cmpDec(rawBalance, '0') <= 0 ? '0.0000' : normalizeCurrencyDb(rawBalance, inv.currencyCode);
 
       await tx
         .update(patientInvoices)
         .set({
           creditNoteTotal: newCreditTotal,
           totalAmount: cmpDec(newTotal, '0') < 0 ? '0.0000' : newTotal,
-          balanceDue: cmpDec(newBalance, '0') < 0 ? '0.0000' : newBalance,
+          balanceDue: newBalance,
           status: cmpDec(newBalance, '0') <= 0 ? 'paid' : inv.status,
         })
         .where(eq(patientInvoices.id, inv.id));
@@ -1380,7 +1740,7 @@ financeInventoryRouter.post('/credit-notes', requirePermission('finance:invoice'
 });
 
 // Refund (Cash-out movement separated from Credit Note!)
-financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), async (req: AuthRequest, res) => {
+financeInventoryRouter.post('/refunds', requirePermission('finance:fx'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
     const endpoint = '/api/v1/refunds';
@@ -1465,19 +1825,21 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
           ? refundableByLedger
           : inv.paidAmount;
 
-      if (cmpDec(maxRefundable, '0') <= 0 || cmpDec(amount, maxRefundable) > 0) {
+      const normalizedRefund = normalizeCurrencyDb(amount, inv.currencyCode);
+      const effectiveMaxRefundable = normalizeCurrencyDb(cmpDec(maxRefundable, '0') < 0 ? '0' : maxRefundable, inv.currencyCode);
+      if (cmpDec(effectiveMaxRefundable, '0') <= 0 || cmpDec(normalizedRefund, effectiveMaxRefundable) > 0) {
         throw new Error(
-          `VALIDATION:مبلغ الاسترداد (${amount}) يتجاوز المبلغ القابل للاسترداد (${cmpDec(maxRefundable, '0') < 0 ? '0.0000' : maxRefundable} ${inv.currencyCode})`,
+          `VALIDATION:مبلغ الاسترداد (${formatPlainCurrency(normalizedRefund, inv.currencyCode)}) يتجاوز المبلغ القابل للاسترداد (${formatPlainCurrency(effectiveMaxRefundable, inv.currencyCode)})`,
         );
       }
 
-      if (cmpDec(account.currentBalance, amount) < 0) {
+      if (cmpDec(account.currentBalance, normalizedRefund) < 0) {
         throw new Error('VALIDATION:رصيد الصندوق غير كافٍ لإجراء الاسترداد النقدي');
       }
 
       const fx = await captureFxSnapshot(tx, clinicId, account.currencyCode, 'USD');
       if (!fx) throw new Error('Missing FX rate');
-      const reportingAmount = mulDec(amount, fx.rate, 4);
+      const reportingAmount = convertAmountWithFx(normalizedRefund, fx, 'USD', true);
 
       const [created] = await tx
         .insert(refunds)
@@ -1486,7 +1848,7 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
           patientId: inv.patientId,
           invoiceId: inv.id,
           cashAccountId: account.id,
-          amount,
+          amount: normalizedRefund,
           currencyCode: account.currencyCode,
           fxSnapshotId: fx.snapshotId,
           reportingAmount,
@@ -1497,12 +1859,12 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
 
       await tx
         .update(cashAccounts)
-        .set({ currentBalance: subDec(account.currentBalance, amount, 4) })
+        .set({ currentBalance: normalizeCurrencyDb(subDec(account.currentBalance, normalizedRefund, 4), account.currencyCode) })
         .where(eq(cashAccounts.id, account.id));
 
       // V4: update invoice paidAmount, balanceDue, and status atomically
-      const newPaidAmount = subDec(inv.paidAmount, amount, 4);
-      const newBalanceDue = addDec(inv.balanceDue, amount, 4);
+      const newPaidAmount = normalizeCurrencyDb(subDec(inv.paidAmount, normalizedRefund, 4), inv.currencyCode);
+      const newBalanceDue = normalizeCurrencyDb(addDec(inv.balanceDue, normalizedRefund, 4), inv.currencyCode);
       const newStatus = cmpDec(newPaidAmount, '0') <= 0 ? 'issued' : 'partially_paid';
       const [updatedInv] = await tx
         .update(patientInvoices)
@@ -1518,7 +1880,7 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
         clinicId,
         cashAccountId: account.id,
         entryType: 'refund_out',
-        amount: mulDec(amount, '-1', 4),
+        amount: mulDec(normalizedRefund, '-1', 4),
         currencyCode: account.currencyCode,
         fxSnapshotId: fx.snapshotId,
         reportingAmount: mulDec(reportingAmount, '-1', 4),
@@ -1574,8 +1936,8 @@ financeInventoryRouter.post('/refunds', requirePermission('finance:payment'), as
   }
 });
 
-// Expenses
-financeInventoryRouter.post('/expenses', requirePermission('finance:payment'), async (req: AuthRequest, res) => {
+// Expenses (Strictly restricted to clinic_admin and accountant via finance:fx)
+financeInventoryRouter.post('/expenses', requirePermission('finance:fx'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
     const endpoint = '/api/v1/expenses';
@@ -1614,13 +1976,14 @@ financeInventoryRouter.post('/expenses', requirePermission('finance:payment'), a
         .limit(1);
       if (!account) throw new Error('NOT_FOUND:Cash account not found');
 
-      if (cmpDec(account.currentBalance, amount) < 0) {
+      const normalizedExp = normalizeCurrencyDb(amount, account.currencyCode);
+      if (cmpDec(account.currentBalance, normalizedExp) < 0) {
         throw new Error('رصيد الصندوق المختار غير كافٍ لتغطية المصروف');
       }
 
       const fx = await captureFxSnapshot(tx, clinicId, account.currencyCode, 'USD');
       if (!fx) throw new Error('Missing FX rate');
-      const reportingAmount = mulDec(amount, fx.rate, 4);
+      const reportingAmount = convertAmountWithFx(normalizedExp, fx, 'USD', true);
 
       const [created] = await tx
         .insert(expenses)
@@ -1630,7 +1993,7 @@ financeInventoryRouter.post('/expenses', requirePermission('finance:payment'), a
           category,
           description,
           cashAccountId: account.id,
-          amount,
+          amount: normalizedExp,
           currencyCode: account.currencyCode,
           fxSnapshotId: fx.snapshotId,
           reportingAmount,
@@ -1642,14 +2005,14 @@ financeInventoryRouter.post('/expenses', requirePermission('finance:payment'), a
 
       await tx
         .update(cashAccounts)
-        .set({ currentBalance: subDec(account.currentBalance, amount, 4) })
+        .set({ currentBalance: normalizeCurrencyDb(subDec(account.currentBalance, normalizedExp, 4), account.currencyCode) })
         .where(eq(cashAccounts.id, account.id));
 
       await tx.insert(cashLedgerEntries).values({
         clinicId,
         cashAccountId: account.id,
         entryType: 'expense_out',
-        amount: mulDec(amount, '-1', 4),
+        amount: mulDec(normalizedExp, '-1', 4),
         currencyCode: account.currencyCode,
         fxSnapshotId: fx.snapshotId,
         reportingAmount: mulDec(reportingAmount, '-1', 4),
@@ -1695,8 +2058,9 @@ financeInventoryRouter.post('/exchange-rates', requirePermission('finance:fx'), 
   try {
     const clinicId = req.clinicId!;
     const { fromCurrency, toCurrency, rate, source } = req.body as Record<string, string>;
-    if (!fromCurrency || !toCurrency || !rate || cmpDec(rate, '0') <= 0) {
-      res.status(400).json({ error: 'Valid currencies and positive rate are required' });
+    const cleanRate = typeof rate === 'string' ? rate.trim().replace(/,/g, '') : String(rate ?? '').trim();
+    if (!fromCurrency || !toCurrency || !cleanRate || !/^\d+(\.\d+)?$/.test(cleanRate) || cmpDec(cleanRate, '0') <= 0) {
+      res.status(400).json({ error: 'العملات وسعر الصرف الموجب مطلوبة بشكل صحيح.' });
       return;
     }
 
@@ -1719,7 +2083,7 @@ financeInventoryRouter.post('/exchange-rates', requirePermission('finance:fx'), 
           clinicId,
           fromCurrency,
           toCurrency,
-          rate,
+          rate: cleanRate,
           source: source || 'manual_clinic_rate',
           createdBy: req.clinicUser!.id,
           isActive: true,
@@ -1751,7 +2115,7 @@ financeInventoryRouter.post('/exchange-rates', requirePermission('finance:fx'), 
 // 2B. DAILY CASH SHIFT CLOSING (Opening -> Expected -> Actual -> Variance -> Approval)
 // ---------------------------------------------------------------------------
 
-financeInventoryRouter.get('/cash-closings', requirePermission('finance:read'), async (req: AuthRequest, res) => {
+financeInventoryRouter.get('/cash-closings', requirePermission('finance:fx'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
     const closings = await db
@@ -1762,11 +2126,11 @@ financeInventoryRouter.get('/cash-closings', requirePermission('finance:read'), 
     res.json({ closings });
   } catch (error) {
     console.error('Load cash closings failed:', error);
-    res.status(500).json({ error: 'Failed to load cash shift closings.' });
+    res.status(500).json({ error: 'تعذر تحميل إغلاقات الصندوق.' });
   }
 });
 
-financeInventoryRouter.post('/cash-closings', requirePermission('finance:payment'), async (req: AuthRequest, res) => {
+financeInventoryRouter.post('/cash-closings', requirePermission('finance:fx'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
     const { cashAccountId, closingDate, actualCountedCash, varianceReason } = req.body as {
@@ -1922,6 +2286,7 @@ financeInventoryRouter.post('/cash-closings/:id/approve', requirePermission('fin
 financeInventoryRouter.get('/reports', requirePermission('reports:view'), async (req: AuthRequest, res) => {
   try {
     const clinicId = req.clinicId!;
+    markExpiredLots(clinicId);
     const snapshots = await db
       .select()
       .from(costSnapshots)
@@ -1935,34 +2300,105 @@ financeInventoryRouter.get('/reports', requirePermission('reports:view'), async 
     const allLots = await db.select().from(lots).where(eq(lots.clinicId, clinicId));
     const allConsumptions = await db.select().from(materialConsumptions).where(eq(materialConsumptions.clinicId, clinicId));
     const allPlanItems = await db.select().from(treatmentPlanItems).where(eq(treatmentPlanItems.clinicId, clinicId));
-    const logs = await db
-      .select()
-      .from(auditLogs)
-      .where(eq(auditLogs.clinicId, clinicId))
-      .orderBy(desc(auditLogs.createdAt))
-      .limit(100);
+    const allCostEstimates = await db.select().from(costEstimates).where(eq(costEstimates.clinicId, clinicId));
+    const logs = hasPermission(req, 'audit:view')
+      ? await db
+          .select()
+          .from(auditLogs)
+          .where(eq(auditLogs.clinicId, clinicId))
+          .orderBy(desc(auditLogs.createdAt))
+          .limit(100)
+      : [];
+
+    // Exclude sample patients (is_sample = 1) so demo seed data NEVER pollutes real clinic reports
+    const samplePatientRows = await db
+      .select({ id: patients.id })
+      .from(patients)
+      .where(and(eq(patients.clinicId, clinicId), eq(patients.isSample, true)));
+    const samplePatientIds = new Set(samplePatientRows.map((p) => p.id));
+
+    const realExecutions = allExecutions.filter((e) => !samplePatientIds.has(e.patientId));
+    const realPayments = allPayments.filter((p) => !samplePatientIds.has(p.patientId));
+    const allRefunds = await db.select().from(refunds).where(eq(refunds.clinicId, clinicId));
+    const realRefunds = allRefunds.filter((r) => !samplePatientIds.has(r.patientId));
+    const realInvoices = invoices.filter((i) => !samplePatientIds.has(i.patientId));
+    const realSampleExecIds = new Set(
+      allExecutions.filter((e) => samplePatientIds.has(e.patientId)).map((e) => e.id),
+    );
+    const realPlanItems = allPlanItems.filter((item) => {
+      const parentExec = realSampleExecIds.size > 0 ? allExecutions.find((e) => e.planItemId === item.id) : undefined;
+      return !parentExec || !samplePatientIds.has(parentExec.patientId);
+    });
 
     const totalProductionUSD = sumDec(
-      allExecutions.filter((e) => e.status !== 'draft' && e.status !== 'reversed').map((e) => e.reportingPrice),
+      realExecutions.filter((e) => e.status !== 'draft' && e.status !== 'reversed').map((e) => e.reportingPrice),
       2,
     );
     const totalCollectionsUSD = sumDec(
-      allPayments.map((p) => p.reportingAmount),
+      [...realPayments.map((p) => p.reportingAmount), ...realRefunds.map((r) => (String(r.reportingAmount).startsWith('-') ? String(r.reportingAmount).slice(1) : `-${r.reportingAmount}`))],
       2,
     );
+    // Convert receivables into USD reporting currency using each invoice's original FX ratio
+    const activeRates = await db
+      .select()
+      .from(exchangeRates)
+      .where(and(eq(exchangeRates.clinicId, clinicId), eq(exchangeRates.isActive, true)));
+    const rateToUsdMap = new Map<string, string>();
+    const usdToCurrencyMap = new Map<string, string>();
+    for (const r of activeRates) {
+      if (r.toCurrency === 'USD') rateToUsdMap.set(r.fromCurrency, r.rate);
+      if (r.fromCurrency === 'USD') usdToCurrencyMap.set(r.toCurrency, r.rate);
+    }
     const totalReceivablesUSD = sumDec(
-      invoices.map((i) => i.balanceDue),
+      realInvoices
+        .filter((i) => i.status !== 'void' && i.status !== 'cancelled' && cmpDec(i.balanceDue, '0') > 0)
+        .map((i) => {
+          if (i.currencyCode === 'USD') return roundCurrency(i.balanceDue, 'USD');
+          if (cmpDec(i.totalAmount, '0') > 0 && cmpDec(i.reportingTotal, '0') > 0) {
+            const ratio = divDec(i.reportingTotal, i.totalAmount, 8);
+            return roundCurrency(mulDec(i.balanceDue, ratio, 4), 'USD');
+          }
+          const inverse = usdToCurrencyMap.get(i.currencyCode);
+          if (inverse && cmpDec(inverse, '0') > 0) {
+            return roundCurrency(divDec(i.balanceDue, inverse, 4), 'USD');
+          }
+          const rate = rateToUsdMap.get(i.currencyCode);
+          return rate ? roundCurrency(mulDec(i.balanceDue, rate, 4), 'USD') : '0.00';
+        }),
       2,
     );
     const totalExpensesUSD = sumDec(
-      allExpenses.filter((e) => e.status === 'posted').map((e) => e.reportingAmount),
+      allExpenses.filter((e) => e.status === 'posted').map((e) => roundCurrency(e.reportingAmount, 'USD')),
       2,
     );
 
     const validExecIds = new Set(
-      allExecutions.filter((e) => e.status === 'approved' || e.status === 'invoiced').map((e) => e.id),
+      realExecutions.filter((e) => e.status === 'approved' || e.status === 'invoiced').map((e) => e.id),
     );
-    const validSnapshots = snapshots.filter((s) => validExecIds.has(s.executionId));
+    const validSnapshots = snapshots
+      .filter((s) => validExecIds.has(s.executionId))
+      .map((s) => {
+        const m = normalizeCurrencyDb(s.materialsCost, 'USD');
+        const l = normalizeCurrencyDb(s.laborCost, 'USD');
+        const e = normalizeCurrencyDb(s.externalLabCost, 'USD');
+        const o = normalizeCurrencyDb(s.overheadCost, 'USD');
+        const d = normalizeCurrencyDb(s.depreciationCost, 'USD');
+        const cost = sumDec([m, l, e, o, d], 4);
+        const rev = normalizeCurrencyDb(s.netRevenue, 'USD');
+        const profit = subDec(rev, cost, 4);
+        return {
+          ...s,
+          materialsCost: m,
+          laborCost: l,
+          externalLabCost: e,
+          overheadCost: o,
+          depreciationCost: d,
+          totalActualCost: cost,
+          netRevenue: rev,
+          profit,
+          marginPercent: s.isIncomplete ? null : calculateMarginPercent(profit, rev),
+        };
+      });
     const completeSnapshots = validSnapshots.filter((s) => !s.isIncomplete);
     const totalActualCostUSD = sumDec(
       completeSnapshots.map((s) => s.totalActualCost),
@@ -1973,16 +2409,22 @@ financeInventoryRouter.get('/reports', requirePermission('reports:view'), async 
       2,
     );
 
-    // Real Inventory Valuation from active/remaining lots (USD reporting cost)
-    const todayStr = new Date().toISOString().slice(0, 10);
+    // Real Inventory Valuation STRICTLY from valid non-expired active lots (USD reporting cost)
+    const todayStr = getLocalTodayDateStr();
     const inventoryValuationByMaterial = allMaterials.map((m) => {
-      const mLots = allLots.filter((l) => l.materialId === m.id && cmpDec(l.remainingBaseQty, '0') > 0);
+      const mValidLots = allLots.filter(
+        (l) =>
+          l.materialId === m.id &&
+          l.status === 'active' &&
+          l.expiryDate >= todayStr &&
+          cmpDec(l.remainingBaseQty, '0') > 0,
+      );
       const validRemainingQty = sumDec(
-        mLots.filter((l) => l.expiryDate >= todayStr && l.status === 'active').map((l) => l.remainingBaseQty),
+        mValidLots.map((l) => l.remainingBaseQty),
         4,
       );
       const valuationUSD = sumDec(
-        mLots.map((l) => mulDec(l.remainingBaseQty, l.unitCostReporting, 4)),
+        mValidLots.map((l) => roundCurrency(mulDec(l.remainingBaseQty, l.unitCostReporting, 4), 'USD')),
         2,
       );
       return {
@@ -2012,15 +2454,156 @@ financeInventoryRouter.get('/reports', requirePermission('reports:view'), async 
           baseUnitCode: m.baseUnitCode,
           executionCount: new Set(rows.map((r) => r.executionId)).size,
           totalQuantityBase: sumDec(rows.map((r) => r.quantityBase), 4),
-          totalCostUSD: sumDec(rows.map((r) => r.totalCostReporting), 2),
+          totalCostUSD: sumDec(rows.map((r) => roundCurrency(r.totalCostReporting, 'USD')), 2),
         };
       })
       .filter((u) => u.executionCount > 0);
 
-    const totalEstimatedPlanCostUSD = sumDec(
-      allPlanItems.map((p) => p.estimatedCost),
+    const realCostEstimates = allCostEstimates.filter((ce) => !ce.patientId || !samplePatientIds.has(ce.patientId));
+    const draftExecutionCount = realExecutions.filter((e) => e.status === 'draft').length;
+    const planItemsEstimatedUSD = sumDec(
+      realPlanItems.map((p) => p.estimatedCost),
       2,
     );
+    const totalEstimatedFromCostEstimatorUSD = sumDec(
+      realCostEstimates.map((ce) => ce.totalEstimatedCost),
+      2,
+    );
+    const totalEstimatedPlanCostUSD =
+      cmpDec(planItemsEstimatedUSD, '0') > 0
+        ? planItemsEstimatedUSD
+        : totalEstimatedFromCostEstimatorUSD;
+
+    const pctVar = (est: string, act: string): string | null => {
+      if (cmpDec(est, '0') <= 0) return null;
+      return mulDec(divDec(subDec(act, est, 4), est, 6), '100', 1);
+    };
+
+    const varianceSource: 'cost_estimates' | 'treatment_plan_items' | 'none' =
+      realCostEstimates.length > 0
+        ? 'cost_estimates'
+        : realPlanItems.length > 0
+          ? 'treatment_plan_items'
+          : 'none';
+
+    const estMaterials =
+      varianceSource === 'cost_estimates'
+        ? sumDec(realCostEstimates.map((ce) => ce.directMaterialsCost), 2)
+        : varianceSource === 'treatment_plan_items'
+          ? planItemsEstimatedUSD
+          : '0.00';
+    const estLab =
+      varianceSource === 'cost_estimates'
+        ? sumDec(realCostEstimates.map((ce) => ce.labCost), 2)
+        : '0.00';
+    const estConsumables =
+      varianceSource === 'cost_estimates'
+        ? sumDec(realCostEstimates.map((ce) => ce.consumablesCost), 2)
+        : '0.00';
+    const estTime =
+      varianceSource === 'cost_estimates'
+        ? sumDec(realCostEstimates.map((ce) => ce.chairStaffCost), 2)
+        : '0.00';
+    const estOverhead =
+      varianceSource === 'cost_estimates'
+        ? sumDec(realCostEstimates.map((ce) => ce.overheadCost), 2)
+        : '0.00';
+    const estTotal =
+      varianceSource === 'cost_estimates'
+        ? sumDec([estMaterials, estLab, estConsumables, estTime, estOverhead], 2)
+        : varianceSource === 'treatment_plan_items'
+          ? planItemsEstimatedUSD
+          : '0.00';
+
+    const actMaterials = sumDec(completeSnapshots.map((s) => s.materialsCost), 2);
+    const actLab = sumDec(completeSnapshots.map((s) => s.externalLabCost), 2);
+    const actConsumables = '0.00';
+    const actTime = sumDec(completeSnapshots.map((s) => s.laborCost), 2);
+    const actOverhead = sumDec(
+      completeSnapshots.flatMap((s) => [s.overheadCost, s.depreciationCost]),
+      2,
+    );
+    const actTotal = sumDec([actMaterials, actLab, actConsumables, actTime, actOverhead], 2);
+    const hasActuals = completeSnapshots.length > 0;
+
+    let statusNoteAr: string | null = null;
+    let statusNoteEn: string | null = null;
+    if (!hasActuals && (varianceSource !== 'none' || draftExecutionCount > 0)) {
+      if (draftExecutionCount > 0) {
+        statusNoteAr = `يوجد ${draftExecutionCount} إجراء قيد المسودة لم يُعتمد بعد (قد يكون محجوباً بسبب نفاد أو انتهاء صلاحية المخزون وفق قاعدة FEFO). يعرض الجدول التكلفة التقديرية مقابل الفعلي المسجّل حتى الآن.`;
+        statusNoteEn = `${draftExecutionCount} draft execution(s) are not yet approved (may be blocked by expired/insufficient stock under FEFO). Showing estimated costs vs actual-so-far.`;
+      } else {
+        statusNoteAr = 'توجد تقديرات أو خطط علاجية محفوظة ولكن لم يُعتمد تنفيذ أي إجراء سريري بعد. يعرض الجدول التكلفة التقديرية مقابل الفعلي المسجّل حتى الآن ($0.00).';
+        statusNoteEn = 'Saved estimates or treatment plans exist, with no approved executions yet. Showing estimated costs vs actual-so-far ($0.00).';
+      }
+    }
+
+    const varianceBreakdown = {
+      source: varianceSource,
+      costEstimateCount: realCostEstimates.length,
+      planItemCount: realPlanItems.length,
+      approvedExecutionCount: validExecIds.size,
+      draftExecutionCount,
+      hasActuals,
+      statusNoteAr,
+      statusNoteEn,
+      components: [
+        {
+          key: 'materials',
+          labelAr: 'المواد المباشرة',
+          labelEn: 'Direct Materials',
+          estimatedUSD: estMaterials,
+          actualUSD: actMaterials,
+          varianceUSD: subDec(actMaterials, estMaterials, 2),
+          variancePct: pctVar(estMaterials, actMaterials),
+        },
+        {
+          key: 'lab',
+          labelAr: 'أجر المخبر',
+          labelEn: 'External Lab',
+          estimatedUSD: estLab,
+          actualUSD: actLab,
+          varianceUSD: subDec(actLab, estLab, 2),
+          variancePct: pctVar(estLab, actLab),
+        },
+        {
+          key: 'consumables',
+          labelAr: 'المستهلكات',
+          labelEn: 'Consumables',
+          estimatedUSD: estConsumables,
+          actualUSD: actConsumables,
+          varianceUSD: subDec(actConsumables, estConsumables, 2),
+          variancePct: pctVar(estConsumables, actConsumables),
+        },
+        {
+          key: 'time',
+          labelAr: 'وقت الكرسي والكادر',
+          labelEn: 'Chair & Staff Time',
+          estimatedUSD: estTime,
+          actualUSD: actTime,
+          varianceUSD: subDec(actTime, estTime, 2),
+          variancePct: pctVar(estTime, actTime),
+        },
+        {
+          key: 'overhead',
+          labelAr: 'التكاليف التشغيلية',
+          labelEn: 'Overhead',
+          estimatedUSD: estOverhead,
+          actualUSD: actOverhead,
+          varianceUSD: subDec(actOverhead, estOverhead, 2),
+          variancePct: pctVar(estOverhead, actOverhead),
+        },
+      ],
+      total: {
+        key: 'total',
+        labelAr: 'الإجمالي',
+        labelEn: 'Total',
+        estimatedUSD: estTotal,
+        actualUSD: actTotal,
+        varianceUSD: subDec(actTotal, estTotal, 2),
+        variancePct: pctVar(estTotal, actTotal),
+      },
+    };
 
     res.json({
       summary: {
@@ -2032,8 +2615,12 @@ financeInventoryRouter.get('/reports', requirePermission('reports:view'), async 
         totalProfitUSD,
         totalInventoryValuationUSD,
         totalEstimatedPlanCostUSD,
+        totalEstimatedFromCostEstimatorUSD,
+        costEstimateCount: realCostEstimates.length,
+        draftExecutionCount,
         incompleteSnapshotCount: validSnapshots.filter((s) => s.isIncomplete).length,
       },
+      varianceBreakdown,
       inventoryValuationByMaterial,
       materialUsageByApprovedExecutions,
       profitabilitySnapshots: validSnapshots,

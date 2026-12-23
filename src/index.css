@@ -16,7 +16,7 @@
 @layer base {
   :root {
     --font-sans: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --font-mono: "JetBrains Mono", "IBM Plex Sans Arabic", "Plus Jakarta Sans", ui-monospace, SFMono-Regular, monospace;
 
     /* Dental Clinic OS — Light Mode Tokens */
     --color-primary: #1686D9;
@@ -52,8 +52,16 @@
     --color-danger: #F06D78;
   }
 
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
   html {
     font-size: 16px;
+    max-width: 100%;
+    overflow-x: clip;
   }
 
   html[data-font-scale="large"] {
@@ -64,13 +72,106 @@
     font-family: var(--font-sans);
     background-color: var(--color-app-bg);
     color: var(--color-text-main);
+    max-width: 100%;
+    overflow-x: clip;
     transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  input,
+  select,
+  textarea {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  img,
+  video,
+  canvas {
+    max-width: 100%;
   }
 
   .font-mono,
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Dark mode semantic overrides for legacy light-mode utility surfaces & inputs (P2-4) */
+.dark .bg-white {
+  background-color: var(--color-surface);
+}
+.dark .bg-slate-50,
+.dark .bg-\[\#F8FCFF\],
+.dark .bg-\[\#F7FBFE\],
+.dark .bg-\[\#F1F8FC\],
+.dark .bg-\[\#F3F8FC\] {
+  background-color: var(--color-surface-subtle);
+}
+.dark .bg-\[\#EBF6FD\] {
+  background-color: var(--color-primary-soft);
+}
+.dark .text-\[\#142D4E\],
+.dark .text-\[\#19324A\],
+.dark .text-slate-900,
+.dark .text-slate-800 {
+  color: var(--color-text-main);
+}
+.dark .text-slate-700,
+.dark .text-slate-600,
+.dark .text-\[\#52677D\],
+.dark .text-\[\#6D8295\] {
+  color: #a9bed3;
+}
+.dark .text-slate-500,
+.dark .text-slate-400 {
+  color: #8fa4ba;
+}
+.dark .border-\[\#DCEAF3\],
+.dark .border-\[\#EBF2F7\],
+.dark .border-slate-200,
+.dark .border-slate-100 {
+  border-color: var(--color-border);
+}
+.dark .divide-\[\#DCEAF3\] > :not([hidden]) ~ :not([hidden]),
+.dark .divide-\[\#EBF2F7\] > :not([hidden]) ~ :not([hidden]),
+.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: var(--color-border);
+}
+.dark input,
+.dark select,
+.dark textarea {
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-main);
+  border-color: var(--color-border);
+}
+.dark input::placeholder,
+.dark textarea::placeholder {
+  color: #7c93aa;
+}
+.dark .bg-red-50,
+.dark .bg-red-50\/80 {
+  background-color: rgba(201, 59, 71, 0.16);
+}
+.dark .text-red-900,
+.dark .text-red-800,
+.dark .text-red-700 {
+  color: #fca5a5;
+}
+.dark .bg-amber-50 {
+  background-color: rgba(201, 130, 30, 0.16);
+}
+.dark .text-amber-900,
+.dark .text-amber-800,
+.dark .text-amber-700 {
+  color: #fcd34d;
+}
+.dark .bg-emerald-50 {
+  background-color: rgba(22, 148, 105, 0.16);
+}
+.dark .text-emerald-900,
+.dark .text-emerald-800,
+.dark .text-emerald-700 {
+  color: #6ee7b7;
 }
 
 @keyframes dental-float {
@@ -140,6 +241,58 @@
   }
 }
 
+@keyframes liquid-caustic-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes liquid-shockwave {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  70% {
+    opacity: 0.18;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+@keyframes liquid-ripple-burst {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.62);
+    opacity: 0;
+  }
+}
+
+@keyframes nano-orbit-cw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nano-orbit-ccw {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
 .dental-hero-float {
   animation: dental-float 6.5s ease-in-out infinite;
 }
@@ -168,6 +321,26 @@
   animation: dental-particle-drift 5.5s ease-in-out infinite;
 }
 
+.liquid-caustic-ring {
+  animation: liquid-caustic-spin 9s linear infinite;
+}
+
+.liquid-shockwave {
+  animation: liquid-shockwave 4.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.liquid-ripple-burst {
+  animation: liquid-ripple-burst 0.85s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.nano-orbit-cw {
+  animation: nano-orbit-cw 14s linear infinite;
+}
+
+.nano-orbit-ccw {
+  animation: nano-orbit-ccw 20s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dental-hero-float,
   .dental-orbit-ring,
@@ -175,7 +348,12 @@
   .dental-slow-spin,
   .dental-slow-spin-reverse,
   .dental-aura-breathe,
-  .dental-particle {
+  .dental-particle,
+  .liquid-caustic-ring,
+  .liquid-shockwave,
+  .liquid-ripple-burst,
+  .nano-orbit-cw,
+  .nano-orbit-ccw {
     animation: none !important;
     transition: none !important;
   }

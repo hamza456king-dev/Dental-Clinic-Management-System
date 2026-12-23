@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import { and, desc, eq } from 'drizzle-orm';
 import { db, FILES_DIR, withTx } from '../db/index.ts';
+import { isValidFdiTooth } from '../lib/validation.ts';
 import {
   allergies,
   appointments,
@@ -39,7 +40,7 @@ import { appendAuditLog } from '../lib/audit.ts';
 import { logger } from '../lib/logger.ts';
 import { sha256Hex } from '../lib/local-auth.ts';
 import { captureFxSnapshot } from '../services/costing.ts';
-import { addDec, mulDec, subDec, cmpDec } from '../lib/decimal.ts';
+import { addDec, cmpDec, mulDec, normalizeCurrencyDb, subDec } from '../lib/decimal.ts';
 
 export const patientFileRouter = Router();
 patientFileRouter.use(requireAuth);
@@ -587,6 +588,7 @@ patientFileRouter.post(
         const nextVersion = (existing?.versionNumber || 0) + 1;
         const now = new Date().toISOString();
 
+        const bt=body.bloodType; if(bt&&!['A+','A-','B+','B-','AB+','AB-','O+','O-'].includes(bt)) throw new Error('VALIDATION:فصيلة الدم غير صالحة');
         const values = {
           bloodType: body.bloodType ?? existing?.bloodType ?? null,
           chronicDiseases: body.chronicDiseases ?? existing?.chronicDiseases ?? null,
@@ -745,8 +747,17 @@ patientFileRouter.post(
       };
 
       if (!Array.isArray(toothNumbers) || toothNumbers.length === 0 || !condition) {
-        res.status(400).json({ error: 'toothNumbers and condition are required' });
+        res.status(400).json({ error: 'أرقام الأسنان والحالة مطلوبة.' });
         return;
+      }
+      for (const tn of toothNumbers) {
+        if (!isValidFdiTooth(tn)) {
+          res.status(400).json({
+            error: `INVALID_TOOTH_NUMBER:رقم السن (${tn}) غير صالح وفق ترقيم FDI (الدائمة 11–48 واللبنية 51–85 ضمن النطاقات الصالحة فقط).`,
+            code: 'INVALID_TOOTH_NUMBER',
+          });
+          return;
+        }
       }
 
       const whenIso = performedAt && !isNaN(new Date(performedAt).getTime())
@@ -809,9 +820,13 @@ patientFileRouter.post(
             .limit(1);
         }
 
-        const effectivePrice = priceUsd && cmpDec(priceUsd, '0') >= 0
-          ? addDec(priceUsd, '0', 4)
-          : ver?.defaultPrice || tpl?.defaultPrice || '0.0000';
+        if (priceUsd !== undefined && priceUsd !== null && priceUsd !== '' && !(typeof priceUsd === 'string' && /^\d+(\.\d{1,2})?$/.test(priceUsd.trim()))) { throw new Error('VALIDATION:السعر لا يمكن أن يكون سالباً أو غير صالح'); }
+        const effectivePrice = normalizeCurrencyDb(
+          priceUsd && cmpDec(priceUsd, '0') >= 0
+            ? priceUsd
+            : ver?.defaultPrice || tpl?.defaultPrice || '0',
+          'USD',
+        );
 
         // Ensure an open encounter for today if creating execution
         let encounterId: string | null = null;
@@ -923,9 +938,9 @@ patientFileRouter.post(
                 discountAmount: '0.0000',
                 lineTotal: effectivePrice,
               });
-              const nextSub = addDec(draftInvoice.subtotal, effectivePrice, 4);
-              const nextTotal = subDec(nextSub, draftInvoice.discountAmount, 4);
-              const nextDue = subDec(nextTotal, draftInvoice.paidAmount, 4);
+              const nextSub = normalizeCurrencyDb(addDec(draftInvoice.subtotal, effectivePrice, 4), 'USD');
+              const nextTotal = normalizeCurrencyDb(subDec(nextSub, draftInvoice.discountAmount, 4), 'USD');
+              const nextDue = normalizeCurrencyDb(subDec(nextTotal, draftInvoice.paidAmount, 4), 'USD');
               [draftInvoice] = await tx
                 .update(patientInvoices)
                 .set({
@@ -1187,6 +1202,7 @@ patientFileRouter.post(
       const targetPath = resolveSafeFilePath(storageKey);
 
       fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+      if(toothNumber&&!isValidFdiTooth(String(toothNumber))){res.status(400).json({error:'Invalid tooth'});return;}
       fs.writeFileSync(targetPath, buffer);
 
       const [created] = await db

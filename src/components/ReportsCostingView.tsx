@@ -4,10 +4,12 @@ import { authFetch } from '../lib/firebase.ts';
 import {
   calculateMarginPercent,
   calculateTargetPrice,
+  cmpDec,
   divDec,
   formatDecimalString,
   mulDec,
   parseDecimal,
+  roundCurrency,
   subDec,
 } from '../lib/decimal.ts';
 import type {
@@ -16,19 +18,36 @@ import type {
   InventoryValuationRow,
   Lang,
   MaterialUsageRow,
+  Patient,
+  ProcedureExecution,
   ReportSummary,
+  ReportVarianceBreakdown,
   StaffUser,
 } from '../types/clinic.ts';
 import { formatMoney, t } from '../i18n/translations.ts';
+import {
+  formatAuditActionLabel,
+  formatAuditActor,
+  formatAuditId,
+  formatClinicDateTime,
+  formatEntityRef,
+  formatEntityTypeLabel,
+  formatRoleLabel,
+  localizeApiError,
+} from '../i18n/statusLabels.ts';
+import { CostEstimatorView } from './CostEstimatorView.tsx';
 
 interface ReportsCostingViewProps {
   lang: Lang;
   summary: ReportSummary;
   snapshots: CostSnapshot[];
+  varianceBreakdown?: ReportVarianceBreakdown | null;
   auditLogs: AuditLog[];
   staff: StaffUser[];
   inventoryValuation: InventoryValuationRow[];
   materialUsage: MaterialUsageRow[];
+  patients?: Patient[];
+  executions?: ProcedureExecution[];
   onRefresh: () => Promise<void>;
 }
 
@@ -36,12 +55,16 @@ export function ReportsCostingView({
   lang,
   summary,
   snapshots,
+  varianceBreakdown = null,
   auditLogs,
   staff,
   inventoryValuation,
   materialUsage,
+  patients = [],
+  executions = [],
   onRefresh,
 }: ReportsCostingViewProps) {
+  const [sectionTab, setSectionTab] = useState<'reports' | 'estimator'>('estimator');
   // Interactive Target Margin & Costing Calculator (starts clean, no sample numbers)
   const [calcCost, setCalcCost] = useState('');
   const [calcMargin, setCalcMargin] = useState('');
@@ -77,7 +100,7 @@ export function ReportsCostingView({
   let matCostDisplay = '—';
   if (packPrice.trim() && packUnits.trim() && usedUnits.trim()) {
     try {
-      matCostDisplay = `$${mulDec(divDec(packPrice.trim(), packUnits.trim(), 6), usedUnits.trim(), 4)}`;
+      matCostDisplay = formatMoney(mulDec(divDec(packPrice.trim(), packUnits.trim(), 6), usedUnits.trim(), 2), 'USD');
     } catch {
       matCostDisplay = '—';
     }
@@ -86,7 +109,7 @@ export function ReportsCostingView({
   let laborCostDisplay = '—';
   if (hourlyRate.trim() && minutesWorked.trim()) {
     try {
-      laborCostDisplay = `$${mulDec(hourlyRate.trim(), divDec(minutesWorked.trim(), '60', 6), 4)}`;
+      laborCostDisplay = formatMoney(mulDec(hourlyRate.trim(), divDec(minutesWorked.trim(), '60', 6), 2), 'USD');
     } catch {
       laborCostDisplay = '—';
     }
@@ -96,8 +119,11 @@ export function ReportsCostingView({
   let simMargin: string | null = null;
   if (calcPrice.trim() && calcCost.trim()) {
     try {
-      simProfit = `$${subDec(calcPrice.trim(), calcCost.trim(), 2)}`;
-      simMargin = calculateMarginPercent(subDec(calcPrice.trim(), calcCost.trim(), 4), calcPrice.trim());
+      const priceRounded = roundCurrency(calcPrice.trim(), 'USD');
+      const costRounded = roundCurrency(calcCost.trim(), 'USD');
+      const profitRounded = subDec(priceRounded, costRounded, 2);
+      simProfit = formatMoney(profitRounded, 'USD');
+      simMargin = calculateMarginPercent(profitRounded, priceRounded);
     } catch {
       simProfit = '—';
       simMargin = null;
@@ -135,12 +161,12 @@ export function ReportsCostingView({
           fullNameAr: staffNameAr.trim(),
           role: staffRole,
           specialty: staffSpecialty.trim() || undefined,
-          hourlyRate: staffHourlyRate.trim() || '0.0000',
+          hourlyRate: staffHourlyRate.trim() || '0.00',
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setStaffMsg({ type: 'err', text: data.error || 'Failed to add staff member' });
+        setStaffMsg({ type: 'err', text: localizeApiError(data.error || 'Failed to add staff member', lang) });
       } else {
         setStaffEmail('');
         setStaffNameAr('');
@@ -171,11 +197,12 @@ export function ReportsCostingView({
   };
 
   const handleExportCsv = async () => {
-    const header = 'ExecutionId,MaterialsCost,LaborCost,ExternalLabCost,OverheadCost,TotalActualCost,NetRevenue,Profit,MarginPercent,Status\n';
+    const header = 'ExecutionId,MaterialsCost,LaborCost,ExternalLabCost,OverheadCost,DepreciationCost,TotalActualCost,NetRevenue,Profit,MarginPercent,Status\n';
+    const fmtCsv = (v: string) => formatDecimalString(v, 2, false);
     const rows = snapshots
       .map(
         (s) =>
-          `${s.executionId},${s.materialsCost},${s.laborCost},${s.externalLabCost},${s.overheadCost},${s.totalActualCost},${s.netRevenue},${s.isIncomplete ? 'INCOMPLETE_COST' : s.profit},${s.isIncomplete || !s.marginPercent ? 'N/A' : s.marginPercent},${s.isIncomplete ? 'INCOMPLETE' : 'COMPLETE'}`,
+          `${s.executionId},${fmtCsv(s.materialsCost)},${fmtCsv(s.laborCost)},${fmtCsv(s.externalLabCost)},${fmtCsv(s.overheadCost)},${fmtCsv(s.depreciationCost)},${fmtCsv(s.totalActualCost)},${fmtCsv(s.netRevenue)},${s.isIncomplete ? 'INCOMPLETE_COST' : fmtCsv(s.profit)},${s.isIncomplete || !s.marginPercent ? 'N/A' : s.marginPercent},${s.isIncomplete ? 'INCOMPLETE' : 'COMPLETE'}`,
       )
       .join('\n');
     const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
@@ -195,8 +222,39 @@ export function ReportsCostingView({
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap items-center gap-2 border-b border-[#DCEAF3] pb-3">
+        <button
+          type="button"
+          onClick={() => setSectionTab('estimator')}
+          className={`inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+            sectionTab === 'estimator'
+              ? 'bg-[#1686D9] text-white'
+              : 'border border-[#DCEAF3] bg-white text-[#142D4E] hover:bg-[#F1F8FC]'
+          }`}
+        >
+          <Calculator className="h-4 w-4" />
+          <span>{lang === 'ar' ? 'حساب التكلفة التقديرية تلقائياً' : 'Automatic Cost Estimator'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setSectionTab('reports')}
+          className={`inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+            sectionTab === 'reports'
+              ? 'bg-[#1686D9] text-white'
+              : 'border border-[#DCEAF3] bg-white text-[#142D4E] hover:bg-[#F1F8FC]'
+          }`}
+        >
+          <BarChart3 className="h-4 w-4" />
+          <span>{lang === 'ar' ? 'التقارير والربحية والتدقيق' : 'Reports, Profitability & Audit'}</span>
+        </button>
+      </div>
+
+      {sectionTab === 'estimator' ? (
+        <CostEstimatorView lang={lang} patients={patients} executions={executions} />
+      ) : (
+        <>
       {/* Financial & Profitability Summary */}
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-4">
+      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
         <div className="rounded-xl border border-[#DCEAF3] bg-white p-4">
           <div className="text-xs text-[#52677D]">{t(lang, 'totalProduction')}</div>
           <div className="mt-1.5 text-lg font-bold font-mono tabular-nums text-[#142D4E]">{formatMoney(summary.totalProductionUSD)}</div>
@@ -245,9 +303,9 @@ export function ReportsCostingView({
           </div>
           <p className="text-xs text-[#52677D] mb-4">{t(lang, 'currencyNoteUSD')}</p>
 
-          {maxCostChart === 0n ? (
+          {maxCostChart === 0n && (!varianceBreakdown || varianceBreakdown.source === 'none') && (summary.draftExecutionCount ?? 0) === 0 ? (
             <div className="py-6 text-center text-xs text-[#52677D]">
-              {lang === 'ar' ? 'لا توجد خطط علاجية أو إجراءات معتمدة لعرضها.' : 'No plans or approved executions to compare yet.'}
+              {lang === 'ar' ? 'لا توجد خطط علاجية أو تقديرات أو إجراءات لعرضها.' : 'No plans, estimates, or executions to compare yet.'}
             </div>
           ) : (
             <div className="space-y-4">
@@ -328,6 +386,75 @@ export function ReportsCostingView({
         </section>
       </div>
 
+      {/* Line-by-line Actual vs Estimated Variance Breakdown */}
+      {varianceBreakdown && (varianceBreakdown.source !== 'none' || varianceBreakdown.hasActuals || varianceBreakdown.draftExecutionCount > 0) && (
+        <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
+          <div className="px-6 py-4 border-b border-[#DCEAF3] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-[#142D4E]">
+                {lang === 'ar'
+                  ? 'تحليل الانحراف: الفعلي مقابل التقديري (حسب المكوّن)'
+                  : 'Actual vs Estimated Variance Breakdown (By Component)'}
+              </h2>
+              <p className="text-xs text-[#52677D] mt-0.5">
+                {varianceBreakdown.source === 'cost_estimates'
+                  ? lang === 'ar'
+                    ? `المصدر التقديري: ${varianceBreakdown.costEstimateCount} لقطة تقدير محفوظة · الإجراءات المعتمدة: ${varianceBreakdown.approvedExecutionCount}`
+                    : `Estimate source: ${varianceBreakdown.costEstimateCount} saved estimate(s) · Approved executions: ${varianceBreakdown.approvedExecutionCount}`
+                  : lang === 'ar'
+                    ? `المصدر التقديري: ${varianceBreakdown.planItemCount} بند خطة علاجية · الإجراءات المعتمدة: ${varianceBreakdown.approvedExecutionCount}`
+                    : `Estimate source: ${varianceBreakdown.planItemCount} treatment plan item(s) · Approved executions: ${varianceBreakdown.approvedExecutionCount}`}
+              </p>
+            </div>
+          </div>
+
+          {(varianceBreakdown.statusNoteAr || varianceBreakdown.statusNoteEn) && (
+            <div className="mx-6 mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 flex items-start gap-2 text-xs text-amber-900">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{lang === 'ar' ? varianceBreakdown.statusNoteAr : varianceBreakdown.statusNoteEn}</span>
+            </div>
+          )}
+
+          <div className="overflow-x-auto mt-3">
+            <table className="w-full min-w-[540px] text-sm">
+              <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-y border-[#DCEAF3]">
+                <tr>
+                  <th className="py-3 px-4 text-start font-medium">{lang === 'ar' ? 'المكوّن' : 'Component'}</th>
+                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'التقديري ($)' : 'Estimated ($)'}</th>
+                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الفعلي ($)' : 'Actual ($)'}</th>
+                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الانحراف ($)' : 'Variance ($)'}</th>
+                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الانحراف (%)' : 'Variance (%)'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#DCEAF3]">
+                {varianceBreakdown.components.map((row) => (
+                  <tr key={row.key} className="hover:bg-[#F1F8FC]/60">
+                    <td className="py-2.5 px-4 font-medium text-[#142D4E]">{lang === 'ar' ? row.labelAr : row.labelEn}</td>
+                    <td className="py-2.5 px-4 text-end font-mono tabular-nums text-[#142D4E]">{formatMoney(row.estimatedUSD, 'USD')}</td>
+                    <td className="py-2.5 px-4 text-end font-mono tabular-nums text-[#142D4E]">{formatMoney(row.actualUSD, 'USD')}</td>
+                    <td className="py-2.5 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9]">{formatMoney(row.varianceUSD, 'USD')}</td>
+                    <td className="py-2.5 px-4 text-end font-mono tabular-nums text-[#52677D]">
+                      {row.variancePct !== null ? `${Number(row.variancePct) > 0 ? '+' : ''}${row.variancePct}%` : '—'}
+                    </td>
+                  </tr>
+                ))}
+                <tr className="bg-[#F8FCFF] font-bold border-t-2 border-[#DCEAF3]">
+                  <td className="py-3 px-4 text-[#142D4E]">{lang === 'ar' ? varianceBreakdown.total.labelAr : varianceBreakdown.total.labelEn}</td>
+                  <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">{formatMoney(varianceBreakdown.total.estimatedUSD, 'USD')}</td>
+                  <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">{formatMoney(varianceBreakdown.total.actualUSD, 'USD')}</td>
+                  <td className="py-3 px-4 text-end font-mono tabular-nums text-[#1686D9]">{formatMoney(varianceBreakdown.total.varianceUSD, 'USD')}</td>
+                  <td className="py-3 px-4 text-end font-mono tabular-nums text-[#142D4E]">
+                    {varianceBreakdown.total.variancePct !== null
+                      ? `${Number(varianceBreakdown.total.variancePct) > 0 ? '+' : ''}${varianceBreakdown.total.variancePct}%`
+                      : '—'}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {/* Inventory Valuation Table */}
       {inventoryValuation.length > 0 && (
         <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
@@ -338,7 +465,7 @@ export function ReportsCostingView({
             </span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-sm">
+            <table className="w-full min-w-[500px] text-sm">
               <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
                 <tr>
                   <th className="py-3 px-4 text-start font-medium">SKU</th>
@@ -387,31 +514,31 @@ export function ReportsCostingView({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-          <div className="rounded-lg bg-[#F1F8FC] border border-[#DCEAF3] p-4 space-y-2.5">
+          <div className="rounded-lg bg-[#F1F8FC] border border-[#DCEAF3] p-4 space-y-2.5 min-w-0">
             <div className="text-xs font-semibold text-[#142D4E]">{lang === 'ar' ? 'تكلفة المادة المستهلكة' : 'Material Consumption Cost'}</div>
-            <div className="grid grid-cols-3 gap-2">
-              <input type="text" value={packPrice} onChange={(e) => setPackPrice(e.target.value)} placeholder={lang === 'ar' ? 'سعر العبوة' : 'Pack $'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
-              <input type="text" value={packUnits} onChange={(e) => setPackUnits(e.target.value)} placeholder={lang === 'ar' ? 'الوحدات' : 'Units'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
-              <input type="text" value={usedUnits} onChange={(e) => setUsedUnits(e.target.value)} placeholder={lang === 'ar' ? 'المستهلك' : 'Used'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-3 gap-2">
+              <input type="text" value={packPrice} onChange={(e) => setPackPrice(e.target.value)} placeholder={lang === 'ar' ? 'سعر العبوة' : 'Pack $'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
+              <input type="text" value={packUnits} onChange={(e) => setPackUnits(e.target.value)} placeholder={lang === 'ar' ? 'الوحدات' : 'Units'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
+              <input type="text" value={usedUnits} onChange={(e) => setUsedUnits(e.target.value)} placeholder={lang === 'ar' ? 'المستهلك' : 'Used'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
             </div>
             <div className="text-sm font-bold font-mono tabular-nums text-[#1686D9]">{matCostDisplay}</div>
           </div>
 
-          <div className="rounded-lg bg-[#F1F8FC] border border-[#DCEAF3] p-4 space-y-2.5">
+          <div className="rounded-lg bg-[#F1F8FC] border border-[#DCEAF3] p-4 space-y-2.5 min-w-0">
             <div className="text-xs font-semibold text-[#142D4E]">{lang === 'ar' ? 'تكلفة العمالة المباشرة' : 'Direct Labor Cost'}</div>
-            <div className="grid grid-cols-2 gap-2">
-              <input type="text" value={hourlyRate} onChange={(e) => setHourlyRate(e.target.value)} placeholder={lang === 'ar' ? 'أجرة الساعة USD' : 'USD/hr'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
-              <input type="text" value={minutesWorked} onChange={(e) => setMinutesWorked(e.target.value)} placeholder={lang === 'ar' ? 'الدقائق' : 'Minutes'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
+              <input type="text" value={hourlyRate} onChange={(e) => setHourlyRate(e.target.value)} placeholder={lang === 'ar' ? 'أجرة الساعة USD' : 'USD/hr'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
+              <input type="text" value={minutesWorked} onChange={(e) => setMinutesWorked(e.target.value)} placeholder={lang === 'ar' ? 'الدقائق' : 'Minutes'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
             </div>
             <div className="text-sm font-bold font-mono tabular-nums text-[#1686D9]">{laborCostDisplay}</div>
           </div>
 
-          <div className="rounded-lg bg-[#F1F8FC] border border-[#DCEAF3] p-4 space-y-2.5">
+          <div className="rounded-lg bg-[#F1F8FC] border border-[#DCEAF3] p-4 space-y-2.5 min-w-0">
             <div className="text-xs font-semibold text-[#142D4E]">{lang === 'ar' ? 'السعر المستهدف والهامش' : 'Target Price & Margin'}</div>
-            <div className="grid grid-cols-3 gap-2">
-              <input type="text" value={calcCost} onChange={(e) => setCalcCost(e.target.value)} placeholder={lang === 'ar' ? 'التكلفة' : 'Cost'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
-              <input type="text" value={calcMargin} onChange={(e) => setCalcMargin(e.target.value)} placeholder={lang === 'ar' ? 'الهامش %' : 'Margin %'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
-              <input type="text" value={calcPrice} onChange={(e) => setCalcPrice(e.target.value)} placeholder={lang === 'ar' ? 'السعر' : 'Price'} className="rounded border border-[#DCEAF3] bg-white px-2 py-1 text-xs font-mono" />
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-3 gap-2">
+              <input type="text" value={calcCost} onChange={(e) => setCalcCost(e.target.value)} placeholder={lang === 'ar' ? 'التكلفة' : 'Cost'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
+              <input type="text" value={calcMargin} onChange={(e) => setCalcMargin(e.target.value)} placeholder={lang === 'ar' ? 'الهامش %' : 'Margin %'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
+              <input type="text" value={calcPrice} onChange={(e) => setCalcPrice(e.target.value)} placeholder={lang === 'ar' ? 'السعر' : 'Price'} className="min-w-0 rounded border border-[#DCEAF3] bg-white px-2 py-1.5 text-xs font-mono" />
             </div>
             <div className="text-xs font-mono tabular-nums text-[#142D4E]">
               {lang === 'ar' ? 'السعر المستهدف:' : 'Target:'} <span className="font-bold text-[#1686D9]">{targetPriceDisplay}</span> · {lang === 'ar' ? 'الربح:' : 'Profit:'} <span className="font-bold text-emerald-700">{simProfit}{simMargin ? ` (${simMargin}%)` : ''}</span>
@@ -434,65 +561,96 @@ export function ReportsCostingView({
               : 'No profitability snapshots yet. Snapshots are computed automatically upon execution approval.'}
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
-                <tr>
-                  <th className="py-3 px-4 text-start font-medium">Execution ID</th>
-                  <th className="py-3 px-4 text-end font-medium">M</th>
-                  <th className="py-3 px-4 text-end font-medium">L</th>
-                  <th className="py-3 px-4 text-end font-medium">E</th>
-                  <th className="py-3 px-4 text-end font-medium">O</th>
-                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'التكلفة' : 'Cost'}</th>
-                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الإيراد' : 'Revenue'}</th>
-                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الربح' : 'Profit'}</th>
-                  <th className="py-3 px-4 text-end font-medium">{lang === 'ar' ? 'الهامش %' : 'Margin %'}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#DCEAF3]">
-                {snapshots.map((s) => (
-                  <tr key={s.id} className="hover:bg-[#F1F8FC]/60">
-                    <td className="py-3 px-4 font-mono text-xs text-[#52677D]">{s.executionId.slice(0, 8)}…</td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums text-xs">{formatMoney(s.materialsCost)}</td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums text-xs">{formatMoney(s.laborCost)}</td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums text-xs">{formatMoney(s.externalLabCost)}</td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums text-xs">{formatMoney(s.overheadCost)}</td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold">
-                      {s.isIncomplete ? (
-                        <span className="text-amber-700" title={s.incompleteReason ?? ''}>
-                          {t(lang, 'costIncomplete')}
-                        </span>
-                      ) : (
-                        formatMoney(s.totalActualCost)
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums">{formatMoney(s.netRevenue)}</td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums font-bold text-emerald-700">
-                      {s.isIncomplete ? '—' : formatMoney(s.profit)}
-                    </td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9]">
-                      {s.isIncomplete || !s.marginPercent ? t(lang, 'notCalculable') : `${s.marginPercent}%`}
-                    </td>
+          <>
+            <div className="md:hidden divide-y divide-[#DCEAF3]">
+              {snapshots.map((s) => (
+                <div key={s.id} className="p-4 space-y-2 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-mono font-semibold text-[#142D4E]">{formatEntityRef(s.executionId, lang)}</span>
+                    <span className="font-mono font-bold text-emerald-700">
+                      {s.isIncomplete ? '—' : formatMoney(s.profit)} ({s.isIncomplete || !s.marginPercent ? t(lang, 'notCalculable') : `${s.marginPercent}%`})
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[#52677D] font-mono">
+                    <span>M: {formatMoney(s.materialsCost)}</span>
+                    <span>L: {formatMoney(s.laborCost)}</span>
+                    <span>E: {formatMoney(s.externalLabCost)}</span>
+                    <span>O: {formatMoney(s.overheadCost)}</span>
+                    <span>D: {formatMoney(s.depreciationCost)}</span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1 border-t border-[#DCEAF3]/60 font-mono">
+                    <span className="text-[#142D4E]">
+                      {lang === 'ar' ? 'التكلفة:' : 'Cost:'} {s.isIncomplete ? t(lang, 'costIncomplete') : formatMoney(s.totalActualCost)}
+                    </span>
+                    <span className="font-semibold text-[#1686D9]">
+                      {lang === 'ar' ? 'الإيراد:' : 'Rev:'} {formatMoney(s.netRevenue)}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[760px] text-sm">
+                <thead className="bg-[#F1F8FC] text-xs text-[#52677D] border-b border-[#DCEAF3]">
+                  <tr>
+                    <th className="py-3 px-4 text-start font-medium whitespace-nowrap">Execution ID</th>
+                    <th className="py-3 px-4 text-end font-medium">M</th>
+                    <th className="py-3 px-4 text-end font-medium">L</th>
+                    <th className="py-3 px-4 text-end font-medium">E</th>
+                    <th className="py-3 px-4 text-end font-medium">O</th>
+                    <th className="py-3 px-4 text-end font-medium">D</th>
+                    <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'التكلفة' : 'Cost'}</th>
+                    <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'الإيراد' : 'Revenue'}</th>
+                    <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'الربح' : 'Profit'}</th>
+                    <th className="py-3 px-4 text-end font-medium whitespace-nowrap">{lang === 'ar' ? 'الهامش %' : 'Margin %'}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-[#DCEAF3]">
+                  {snapshots.map((s) => (
+                    <tr key={s.id} className="hover:bg-[#F1F8FC]/60">
+                      <td className="py-3 px-4 font-mono text-xs text-[#52677D] whitespace-nowrap">{formatEntityRef(s.executionId, lang)}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums text-xs whitespace-nowrap">{formatMoney(s.materialsCost)}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums text-xs whitespace-nowrap">{formatMoney(s.laborCost)}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums text-xs whitespace-nowrap">{formatMoney(s.externalLabCost)}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums text-xs whitespace-nowrap">{formatMoney(s.overheadCost)}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums text-xs whitespace-nowrap">{formatMoney(s.depreciationCost)}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold whitespace-nowrap">
+                        {s.isIncomplete ? (
+                          <span className="text-amber-700" title={s.incompleteReason ?? ''}>
+                            {t(lang, 'costIncomplete')}
+                          </span>
+                        ) : (
+                          formatMoney(s.totalActualCost)
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums whitespace-nowrap">{formatMoney(s.netRevenue)}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
+                        {s.isIncomplete ? '—' : formatMoney(s.profit)}
+                      </td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold text-[#1686D9] whitespace-nowrap">
+                        {s.isIncomplete || !s.marginPercent ? t(lang, 'notCalculable') : `${s.marginPercent}%`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
 
       {/* Staff RBAC & Audit Trail */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-4">
-          <div className="flex items-center justify-between gap-2">
+        <section className="rounded-xl border border-[#DCEAF3] bg-white p-4 sm:p-6 space-y-4 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-[#142D4E] flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-[#1686D9]" />
-              <span>{lang === 'ar' ? 'الفريق والصلاحيات (تعطيل بدون حذف)' : 'Staff & RBAC (Disable Without Deleting)'}</span>
+              <ShieldCheck className="h-4 w-4 text-[#1686D9] shrink-0" />
+              <span>{lang === 'ar' ? 'الفريق والصلاحيات (تعطيل بدون حذف)' : 'Staff & Permissions (Disable Without Deleting)'}</span>
             </h3>
             <button
               type="button"
               onClick={() => setShowAddStaff((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
+              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC] whitespace-nowrap shrink-0"
             >
               <UserPlus className="h-3.5 w-3.5 text-[#1686D9]" />
               <span>{lang === 'ar' ? 'إضافة موظف' : 'Add Staff'}</span>
@@ -513,7 +671,7 @@ export function ReportsCostingView({
                   required
                   value={staffEmail}
                   onChange={(e) => setStaffEmail(e.target.value)}
-                  placeholder={lang === 'ar' ? 'البريد الإلكتروني للدخول *' : 'Google Sign-In Email *'}
+                  placeholder={lang === 'ar' ? 'البريد الإلكتروني للدخول *' : 'Sign-In Email *'}
                   className="rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs font-mono"
                 />
                 <select value={staffRole} onChange={(e) => setStaffRole(e.target.value as typeof staffRole)} className="rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs">
@@ -579,17 +737,17 @@ export function ReportsCostingView({
           ) : (
             <div className="divide-y divide-[#DCEAF3] text-xs">
               {staff.map((m) => (
-                <div key={m.id} className="py-3 flex items-center justify-between gap-3">
-                  <div>
+                <div key={m.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
                     <div className="font-semibold text-[#142D4E]">{lang === 'ar' ? m.fullNameAr : m.fullName}</div>
-                    <div className="text-[#52677D] font-mono">
-                      {m.role} · {m.email} · ${formatDecimalString(m.hourlyRate, 2)}/hr
+                    <div className="text-[#52677D] font-mono break-all sm:break-normal">
+                      {formatRoleLabel(m.role, lang)} · {m.email} · ${formatDecimalString(m.hourlyRate, 2)}/hr
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => handleToggleStaffActive(m)}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                    className={`min-h-[44px] sm:min-h-[32px] shrink-0 rounded-lg border px-3 py-1.5 text-xs font-medium ${
                       m.isActive
                         ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                         : 'border-[#DCEAF3] bg-[#F1F8FC] text-[#52677D]'
@@ -612,13 +770,27 @@ export function ReportsCostingView({
           ) : (
             <div className="divide-y divide-[#DCEAF3] max-h-80 overflow-y-auto text-xs">
               {auditLogs.map((log) => (
-                <div key={log.id} className="py-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-semibold text-[#142D4E]">{log.action}</span>
-                    <span className="font-mono text-[#52677D]">{new Date(log.createdAt).toLocaleString()}</span>
+                <div key={log.id} className="py-2.5 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded bg-[#EBF6FD] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#1686D9]" dir="ltr">
+                        {formatAuditId(log.id, log.chainSeq, Boolean(log.isDemo))}
+                      </span>
+                      <span className="font-semibold text-[#142D4E]">{formatAuditActionLabel(log.action, lang)}</span>
+                      <span className="rounded bg-[#F1F8FC] px-1.5 py-0.5 text-[10px] font-medium text-[#52677D]">
+                        {formatEntityTypeLabel(log.entityType, lang)}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-[#52677D] tabular-nums" dir="ltr">
+                      {formatClinicDateTime(log.createdAt, lang)}
+                    </span>
                   </div>
-                  <div className="text-[#52677D] mt-0.5">
-                    {log.actorEmail} · {log.entityType} ({log.entityId.slice(0, 8)}…)
+                  <div className="text-[11px] text-[#52677D]">
+                    {lang === 'ar' ? 'الفاعل:' : 'Actor:'}{' '}
+                    <strong className="font-medium text-[#142D4E]">
+                      {formatAuditActor(log, lang, staff)}
+                    </strong>{' '}
+                    · {formatEntityRef(log.entityId, lang)}
                   </div>
                 </div>
               ))}
@@ -626,6 +798,8 @@ export function ReportsCostingView({
           )}
         </section>
       </div>
+        </>
+      )}
     </div>
   );
 }

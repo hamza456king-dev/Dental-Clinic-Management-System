@@ -31,7 +31,9 @@ import {
   Award,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import { formatDecimalString } from '../lib/decimal.ts';
 import { formatMoney, t } from '../i18n/translations.ts';
+import { formatStatusLabel } from '../i18n/statusLabels.ts';
 import type {
   ArchiveCasesResponse,
   ArchiveGrowthMetric,
@@ -78,6 +80,63 @@ function csvEscape(value: string | number | null | undefined): string {
   return `"${neutralized.replace(/"/g, '""')}"`;
 }
 
+export function buildArchiveCasesCsv(rows: ArchiveCasesResponse['rows'], lang: Lang): string {
+  const headers =
+    lang === 'ar'
+      ? [
+          'رقم التنفيذ',
+          'رقم الزيارة',
+          'ملف المريض',
+          'اسم المريض',
+          'فئة العلاج',
+          'الإجراء',
+          'السن',
+          'الطبيب',
+          'الفرع',
+          'الحالة',
+          'القيمة USD',
+          'تاريخ الاعتماد (مؤقت)',
+        ]
+      : [
+          'Execution ID',
+          'Visit ID',
+          'File #',
+          'Patient',
+          'Category',
+          'Procedure',
+          'Tooth',
+          'Dentist',
+          'Branch',
+          'Status',
+          'Price USD',
+          'Approved At (Interim Basis)',
+        ];
+
+  const lines = [
+    headers.map(csvEscape).join(','),
+    ...rows.map((r) =>
+      [
+        r.executionId,
+        r.encounterId,
+        r.fileNumber,
+        lang === 'ar' ? r.patientNameAr : r.patientName,
+        lang === 'ar' ? r.categoryMeta.labelAr : r.categoryMeta.labelEn,
+        lang === 'ar' ? r.treatmentNameAr : r.treatmentName,
+        r.toothNumber ?? '—',
+        lang === 'ar' ? r.dentistNameAr : r.dentistName,
+        lang === 'ar' ? (r.branchNameAr ?? '—') : (r.branchName ?? '—'),
+        formatStatusLabel(r.status, lang),
+        formatDecimalString(r.reportingPriceUSD, 2, false),
+        r.approvedAt ? kwDate(r.approvedAt) : '—',
+      ]
+        .map(csvEscape)
+        .join(','),
+    ),
+  ];
+
+  return '\uFEFF' + lines.join('\r\n');
+}
+
 function formatGrowthDisplay(metric: ArchiveGrowthMetric, lang: Lang): { text: string; tone: string } {
   switch (metric.growthStatus) {
     case 'new_activity':
@@ -99,6 +158,7 @@ function formatGrowthDisplay(metric: ArchiveGrowthMetric, lang: Lang): { text: s
   }
 }
 
+const kwDate=(s?:string|null)=>s?new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kuwait'}).format(new Date(s)):'';
 export function ArchiveAnalyticsView({
   lang,
   mode,
@@ -275,60 +335,8 @@ export function ArchiveAnalyticsView({
 
   const handleExportCsv = () => {
     if (!casesData || casesData.rows.length === 0) return;
-    const headers =
-      lang === 'ar'
-        ? [
-            'رقم التنفيذ',
-            'رقم الزيارة',
-            'ملف المريض',
-            'اسم المريض',
-            'فئة العلاج',
-            'الإجراء',
-            'السن',
-            'الطبيب',
-            'الفرع',
-            'الحالة',
-            'القيمة USD',
-            'تاريخ الاعتماد (مؤقت)',
-          ]
-        : [
-            'Execution ID',
-            'Visit ID',
-            'File #',
-            'Patient',
-            'Category',
-            'Procedure',
-            'Tooth',
-            'Dentist',
-            'Branch',
-            'Status',
-            'Price USD',
-            'Approved At (Interim Basis)',
-          ];
-
-    const lines = [
-      headers.map(csvEscape).join(','),
-      ...casesData.rows.map((r) =>
-        [
-          r.executionId,
-          r.encounterId,
-          r.fileNumber,
-          lang === 'ar' ? r.patientNameAr : r.patientName,
-          lang === 'ar' ? r.categoryMeta.labelAr : r.categoryMeta.labelEn,
-          lang === 'ar' ? r.treatmentNameAr : r.treatmentName,
-          r.toothNumber ?? '—',
-          lang === 'ar' ? r.dentistNameAr : r.dentistName,
-          lang === 'ar' ? r.branchNameAr ?? '—' : r.branchName ?? '—',
-          r.status,
-          Number(r.reportingPriceUSD).toFixed(2),
-          r.approvedAt ? r.approvedAt.slice(0, 10) : '—',
-        ]
-          .map(csvEscape)
-          .join(','),
-      ),
-    ];
-
-    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const csvContent = buildArchiveCasesCsv(casesData.rows, lang);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -374,20 +382,22 @@ export function ArchiveAnalyticsView({
       icon: Activity,
       formula:
         lang === 'ar'
-          ? 'COUNT(DISTINCT procedure_executions.id) للإجراءات المعتمدة فقط (باستثناء الخطط والمسودات والمعكوسة).'
-          : 'COUNT(DISTINCT procedure_executions.id) for approved executions only (excluding plans, drafts, reversed).',
+          ? 'إجمالي الإجراءات العلاجية المعتمدة فقط (باستثناء الخطط والمسودات والإجراءات المعكوسة).'
+          : 'Total approved clinical procedures only (excluding plans, drafts, and reversed entries).',
     },
     {
       id: 'visits',
       title: t(lang, 'archiveKpiVisits'),
       value: kpis ? kpis.visitCount.toLocaleString('en-US') : '0',
-      sub: kpis ? `${momVisit.text} MoM` : '',
+      sub: kpis
+        ? `${momVisit.text} ${lang === 'ar' ? 'مقارنة بالشهر السابق' : 'vs previous month'}`
+        : '',
       subTone: momVisit.tone,
       icon: Calendar,
       formula:
         lang === 'ar'
-          ? 'COUNT(DISTINCT procedure_executions.encounter_id) — عدد الزيارات العلاجية الفريدة وليس معرف حالة مستقلة.'
-          : 'COUNT(DISTINCT procedure_executions.encounter_id) — unique treatment visits (not separate clinical cases).',
+          ? 'عدد الزيارات العلاجية الفريدة التي تضمنت إجراءً معتمداً واحداً على الأقل.'
+          : 'Number of distinct treatment visits with at least one approved procedure.',
     },
     {
       id: 'patients',
@@ -398,8 +408,8 @@ export function ArchiveAnalyticsView({
       icon: Users,
       formula:
         lang === 'ar'
-          ? 'COUNT(DISTINCT procedure_executions.patient_id) — عدد المرضى الفريدين ضمن النطاق.'
-          : 'COUNT(DISTINCT procedure_executions.patient_id) — unique patients in the selected period.',
+          ? 'عدد المرضى الفريدين الذين لديهم إجراءات معتمدة ضمن الفترة المحددة.'
+          : 'Number of unique patients with approved procedures in the selected period.',
     },
     {
       id: 'types',
@@ -410,8 +420,8 @@ export function ArchiveAnalyticsView({
       icon: Layers,
       formula:
         lang === 'ar'
-          ? 'COUNT(DISTINCT procedure_templates.category) للفئات التي لديها تنفيذ معتمد واحد على الأقل.'
-          : 'COUNT(DISTINCT procedure_templates.category) with at least one approved execution.',
+          ? 'عدد فئات العلاج التي سُجّل فيها إجراء معتمد واحد على الأقل.'
+          : 'Number of treatment categories with at least one approved procedure.',
     },
     {
       id: 'top',
@@ -462,7 +472,7 @@ export function ArchiveAnalyticsView({
             type="button"
             onClick={() => void fetchAll()}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 min-h-[38px] rounded-lg border border-[#DCEAF3] bg-white px-3 text-xs font-semibold text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-60 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[38px] rounded-lg border border-[#DCEAF3] bg-white px-3 text-xs font-semibold text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-60 whitespace-nowrap"
           >
             <RefreshCw className={`h-3.5 w-3.5 text-[#1686D9] ${loading ? 'animate-spin' : ''}`} />
             <span>{lang === 'ar' ? 'تحديث' : 'Refresh'}</span>
@@ -471,7 +481,7 @@ export function ArchiveAnalyticsView({
             type="button"
             onClick={handleExportCsv}
             disabled={!casesData || casesData.rows.length === 0}
-            className="inline-flex items-center gap-1.5 min-h-[38px] rounded-lg border border-[#DCEAF3] bg-white px-3 text-xs font-semibold text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[38px] rounded-lg border border-[#DCEAF3] bg-white px-3 text-xs font-semibold text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-50 whitespace-nowrap"
           >
             <Download className="h-3.5 w-3.5 text-[#20A67A]" />
             <span>{t(lang, 'archiveExportCsv')}</span>
@@ -479,24 +489,11 @@ export function ArchiveAnalyticsView({
           <button
             type="button"
             onClick={handlePrintPdf}
-            className="inline-flex items-center gap-1.5 min-h-[38px] rounded-lg bg-[#1686D9] px-3.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[38px] rounded-lg bg-[#1686D9] px-3.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] whitespace-nowrap"
           >
             <Printer className="h-3.5 w-3.5" />
             <span>{t(lang, 'archiveExportPdf')}</span>
           </button>
-        </div>
-      </div>
-
-      {/* Transparent Date Basis & Timezone Governance Notice */}
-      <div className="rounded-xl border border-[#E7A33E]/40 bg-[#E7A33E]/8 px-4 py-3 flex items-start gap-2.5 text-xs text-[#7D510D]">
-        <Info className="h-4 w-4 shrink-0 mt-0.5 text-[#B7791F]" />
-        <div className="space-y-1 leading-relaxed">
-          <p>{t(lang, 'archiveInterimNotice')}</p>
-          {summary && (
-            <p className="font-mono text-[11px] text-[#7D510D]/90" dir="ltr">
-              timezone={summary.timezone} ({summary.timezoneSource}) · dateBasis={summary.dateBasis} · source=procedure_executions
-            </p>
-          )}
         </div>
       </div>
 
@@ -648,10 +645,10 @@ export function ArchiveAnalyticsView({
               className="w-full min-h-[38px] rounded-lg border border-[#DCEAF3] bg-[#F8FCFF] px-2.5 text-xs text-[#19324A] focus:border-[#1686D9] focus:outline-none"
             >
               <option value="all_approved">
-                {lang === 'ar' ? 'جميع المعتمدة (approved / invoiced)' : 'All Approved'}
+                {lang === 'ar' ? 'جميع الإجراءات المعتمدة' : 'All Approved'}
               </option>
-              <option value="approved">{lang === 'ar' ? 'معتمد غير مفوتر (approved)' : 'Approved Only'}</option>
-              <option value="invoiced">{lang === 'ar' ? 'معتمد ومفوتر (invoiced)' : 'Invoiced Only'}</option>
+              <option value="approved">{lang === 'ar' ? 'معتمد (غير مفوتر)' : 'Approved Only'}</option>
+              <option value="invoiced">{lang === 'ar' ? 'معتمد ومفوتر' : 'Invoiced Only'}</option>
             </select>
           </div>
         </div>
@@ -741,7 +738,7 @@ export function ArchiveAnalyticsView({
                   : 'Distinct approved procedures (* marks current partial month)'}
               </p>
             </div>
-            <div className="inline-flex rounded-lg border border-[#DCEAF3] bg-[#F8FCFF] p-0.5 print:hidden">
+            <div className="inline-flex max-w-full overflow-x-auto rounded-lg border border-[#DCEAF3] bg-[#F8FCFF] p-0.5 print:hidden">
               {(
                 [
                   { id: 'stacked', label: t(lang, 'archiveChartStacked') },
@@ -753,7 +750,7 @@ export function ArchiveAnalyticsView({
                   key={m.id}
                   type="button"
                   onClick={() => setChartMode(m.id)}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  className={`px-2.5 py-1.5 sm:py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     chartMode === m.id ? 'bg-white text-[#1686D9] shadow-xs' : 'text-[#6D8295] hover:text-[#142D4E]'
                   }`}
                 >
@@ -764,15 +761,15 @@ export function ArchiveAnalyticsView({
           </div>
 
           {loading && !frequency ? (
-            <div className="h-[290px] rounded-xl bg-[#F1F8FC] animate-pulse" />
+            <div className="h-[260px] sm:h-[290px] rounded-xl bg-[#F1F8FC] animate-pulse" />
           ) : freqSeries.length === 0 || activeCategories.length === 0 ? (
-            <div className="h-[290px] rounded-xl border border-dashed border-[#DCEAF3] bg-[#F8FCFF] flex flex-col items-center justify-center text-center p-6">
+            <div className="h-[260px] sm:h-[290px] rounded-xl border border-dashed border-[#DCEAF3] bg-[#F8FCFF] flex flex-col items-center justify-center text-center p-6">
               <Archive className="h-8 w-8 text-[#98ACBE] mb-2" />
               <p className="text-sm font-semibold text-[#142D4E]">{t(lang, 'archiveEmptyTitle')}</p>
               <p className="text-xs text-[#6D8295] mt-1 max-w-sm">{t(lang, 'archiveEmptyDesc')}</p>
             </div>
           ) : (
-            <div className="h-[290px] w-full min-w-0" dir="ltr">
+            <div className="h-[260px] sm:h-[290px] w-full min-w-0" dir="ltr">
               <ResponsiveContainer width="100%" height="100%">
                 {chartMode === 'line' ? (
                   <LineChart data={freqSeries}>
@@ -824,8 +821,8 @@ export function ArchiveAnalyticsView({
               <h3 className="text-sm font-bold text-[#142D4E]">{t(lang, 'archiveTrendsTitle')}</h3>
               <p className="text-[11px] text-[#6D8295] mt-0.5">
                 {lang === 'ar'
-                  ? 'مقارنة عدد الإجراءات (procedure_executions.id) مع الزيارات العلاجية الفريدة (encounter_id)'
-                  : 'Compares approved procedures against distinct treatment visits (encounter_id)'}
+                  ? 'مقارنة عدد الإجراءات المعتمدة مع الزيارات العلاجية الفريدة'
+                  : 'Compares approved procedures against distinct treatment visits'}
               </p>
             </div>
             {trends?.qoq && (
@@ -839,13 +836,13 @@ export function ArchiveAnalyticsView({
           </div>
 
           {loading && !trends ? (
-            <div className="h-[290px] rounded-xl bg-[#F1F8FC] animate-pulse" />
+            <div className="h-[260px] sm:h-[290px] rounded-xl bg-[#F1F8FC] animate-pulse" />
           ) : trendSeries.length === 0 ? (
-            <div className="h-[290px] rounded-xl border border-dashed border-[#DCEAF3] bg-[#F8FCFF] flex items-center justify-center text-xs text-[#6D8295]">
+            <div className="h-[260px] sm:h-[290px] rounded-xl border border-dashed border-[#DCEAF3] bg-[#F8FCFF] flex items-center justify-center text-xs text-[#6D8295]">
               {t(lang, 'archiveGrowthNoData')}
             </div>
           ) : (
-            <div className="h-[290px] w-full min-w-0" dir="ltr">
+            <div className="h-[260px] sm:h-[290px] w-full min-w-0" dir="ltr">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={trendSeries}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E5F0F7" />
@@ -893,7 +890,7 @@ export function ArchiveAnalyticsView({
             <span className="text-[11px] font-mono text-[#6D8295] tabular-nums">{treatments.length}</span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-xs">
+            <table className="w-full min-w-[520px] text-xs">
               <thead className="bg-[#F8FCFF] text-[#6D8295] border-b border-[#DCEAF3]">
                 <tr>
                   <th className="text-start font-semibold px-4 py-2.5">{lang === 'ar' ? 'العلاج' : 'Procedure'}</th>
@@ -941,18 +938,18 @@ export function ArchiveAnalyticsView({
           </div>
         </div>
 
-        {/* Monthly MoM Growth Table */}
+        {/* Monthly Growth Table */}
         <div className="rounded-2xl border border-[#DCEAF3] bg-white overflow-hidden">
           <div className="px-5 py-4 border-b border-[#DCEAF3] flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-[#142D4E]">
-              {lang === 'ar' ? 'جدول النمو الشهري (MoM)' : 'Month-over-Month Growth Table'}
+              {lang === 'ar' ? 'جدول النمو الشهري (مقارنة بالشهر السابق)' : 'Month-over-Month Growth Table'}
             </h3>
             <span className="text-[11px] text-[#6D8295]">
               * {t(lang, 'archiveCurrentMonthTag')}
             </span>
           </div>
           <div className="overflow-x-auto max-h-[340px]">
-            <table className="w-full text-xs">
+            <table className="w-full min-w-[460px] text-xs">
               <thead className="bg-[#F8FCFF] text-[#6D8295] border-b border-[#DCEAF3] sticky top-0">
                 <tr>
                   <th className="text-start font-semibold px-4 py-2.5">{lang === 'ar' ? 'الشهر' : 'Month'}</th>
@@ -1010,8 +1007,42 @@ export function ArchiveAnalyticsView({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
+        <div className="md:hidden divide-y divide-[#EBF2F7] text-xs">
+          {!casesData || casesData.rows.length === 0 ? (
+            <div className="px-4 py-10 text-center text-[#6D8295]">
+              {loading ? t(lang, 'loadingWorkspace') : t(lang, 'archiveEmptyTitle')}
+            </div>
+          ) : (
+            casesData.rows.map((row) => (
+              <div key={row.executionId} className="p-4 space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-[#142D4E]">{lang === 'ar' ? row.patientNameAr : row.patientName}</div>
+                    <div className="text-[11px] font-mono text-[#6D8295]">{row.fileNumber}</div>
+                  </div>
+                  <span className="font-mono font-semibold text-[#142D4E] tabular-nums shrink-0">
+                    {formatMoney(row.reportingPriceUSD, 'USD')}
+                  </span>
+                </div>
+                <div className="font-medium text-[#142D4E]">
+                  {lang === 'ar' ? row.treatmentNameAr : row.treatmentName}
+                  {row.toothNumber ? ` · #${row.toothNumber}` : ''}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6D8295]">
+                  <span>
+                    {lang === 'ar' ? row.dentistNameAr : row.dentistName} · {row.approvedAt ? kwDate(row.approvedAt) : '—'}
+                  </span>
+                  <span className={`font-semibold ${row.status === 'invoiced' ? 'text-[#20A67A]' : 'text-[#1686D9]'}`}>
+                    {formatStatusLabel(row.status, lang)}
+                  </span>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full min-w-[780px] text-xs">
             <thead className="bg-[#F8FCFF] text-[#6D8295] border-b border-[#DCEAF3]">
               <tr>
                 <th className="text-start font-semibold px-4 py-3 whitespace-nowrap">
@@ -1037,9 +1068,9 @@ export function ArchiveAnalyticsView({
                       (sortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
                   </button>
                 </th>
-                <th className="text-center font-semibold px-3 py-3">{lang === 'ar' ? 'السن' : 'Tooth'}</th>
+                <th className="text-center font-semibold px-3 py-3 whitespace-nowrap">{lang === 'ar' ? 'السن' : 'Tooth'}</th>
                 <th className="text-start font-semibold px-3 py-3">{lang === 'ar' ? 'الطبيب' : 'Dentist'}</th>
-                <th className="text-center font-semibold px-3 py-3">
+                <th className="text-center font-semibold px-3 py-3 whitespace-nowrap">
                   <button
                     type="button"
                     onClick={() => handleSort('status')}
@@ -1050,7 +1081,7 @@ export function ArchiveAnalyticsView({
                       (sortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
                   </button>
                 </th>
-                <th className="text-end font-semibold px-4 py-3">
+                <th className="text-end font-semibold px-4 py-3 whitespace-nowrap">
                   <button
                     type="button"
                     onClick={() => handleSort('price')}
@@ -1074,7 +1105,7 @@ export function ArchiveAnalyticsView({
                 casesData.rows.map((row) => (
                   <tr key={row.executionId} className="hover:bg-[#F8FCFF]">
                     <td className="px-4 py-3 font-mono text-[#52677D] tabular-nums whitespace-nowrap">
-                      {row.approvedAt ? row.approvedAt.slice(0, 10) : '—'}
+                      {row.approvedAt ? kwDate(row.approvedAt) : '—'}
                     </td>
                     <td className="px-3 py-3">
                       <div className="font-semibold text-[#142D4E]">
@@ -1090,19 +1121,19 @@ export function ArchiveAnalyticsView({
                         {lang === 'ar' ? row.categoryMeta.labelAr : row.categoryMeta.labelEn}
                       </div>
                     </td>
-                    <td className="px-3 py-3 text-center font-mono text-[#52677D] tabular-nums">
+                    <td className="px-3 py-3 text-center font-mono text-[#52677D] tabular-nums whitespace-nowrap">
                       {row.toothNumber ?? '—'}
                     </td>
                     <td className="px-3 py-3 text-[#52677D] whitespace-nowrap">
                       {lang === 'ar' ? row.dentistNameAr : row.dentistName}
                     </td>
-                    <td className="px-3 py-3 text-center">
+                    <td className="px-3 py-3 text-center whitespace-nowrap">
                       <span
-                        className={`text-[11px] font-semibold font-mono ${
+                        className={`text-[11px] font-semibold ${
                           row.status === 'invoiced' ? 'text-[#20A67A]' : 'text-[#1686D9]'
                         }`}
                       >
-                        {row.status}
+                        {formatStatusLabel(row.status, lang)}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-end font-mono font-semibold text-[#142D4E] tabular-nums whitespace-nowrap">
@@ -1117,7 +1148,7 @@ export function ArchiveAnalyticsView({
 
         {/* Pagination */}
         {casesData && casesData.pagination.totalPages > 1 && (
-          <div className="px-5 py-3 border-t border-[#DCEAF3] flex items-center justify-between gap-4 print:hidden">
+          <div className="px-4 sm:px-5 py-3 border-t border-[#DCEAF3] flex flex-wrap items-center justify-between gap-3 print:hidden">
             <span className="text-xs text-[#6D8295] tabular-nums">
               {lang === 'ar'
                 ? `صفحة ${casesData.pagination.page} من ${casesData.pagination.totalPages}`
@@ -1128,7 +1159,7 @@ export function ArchiveAnalyticsView({
                 type="button"
                 disabled={page <= 1}
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs font-medium text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-40"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-medium text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-40"
               >
                 {lang === 'ar' ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
                 <span>{lang === 'ar' ? 'السابق' : 'Prev'}</span>
@@ -1137,7 +1168,7 @@ export function ArchiveAnalyticsView({
                 type="button"
                 disabled={page >= casesData.pagination.totalPages}
                 onClick={() => setPage((p) => p + 1)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs font-medium text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-40"
+                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center gap-1 rounded-lg border border-[#DCEAF3] bg-white px-3 py-1.5 text-xs font-medium text-[#142D4E] hover:bg-[#EBF6FD] disabled:opacity-40"
               >
                 <span>{lang === 'ar' ? 'التالي' : 'Next'}</span>
                 {lang === 'ar' ? <ChevronLeft className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}

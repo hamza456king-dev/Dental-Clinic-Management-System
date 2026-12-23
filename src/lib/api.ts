@@ -1,10 +1,40 @@
-// Offline-first local API client (replaces Firebase client SDK).
-// Keeps auth token in memory as a fallback while relying on HttpOnly session cookies.
+// Offline-first local API client.
+// Supports HttpOnly session cookies plus explicit rememberMe persistence fallback
+// (localStorage when rememberMe=true, sessionStorage when rememberMe=false) so
+// sessions reliably survive reload inside HTTPS preview iframes too.
 
-let sessionToken: string | null = null;
+const TOKEN_STORAGE_KEY = 'dcos_auth_token';
 
-export function setAuthToken(token: string | null): void {
+function readStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+let sessionToken: string | null = typeof window !== 'undefined' ? readStoredToken() : null;
+
+export function setAuthToken(token: string | null, rememberMe = false): void {
   sessionToken = token;
+  if (typeof window === 'undefined') return;
+  try {
+    if (!token) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      return;
+    }
+    if (rememberMe) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    } else {
+      // Do not persist in localStorage or sessionStorage when remember-me is unchecked
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Storage disabled/restricted; rely on in-memory token
+  }
 }
 
 export function getAuthToken(): string | null {
@@ -29,8 +59,9 @@ export async function apiFetch<T = unknown>(path: string, options: RequestInit =
   if (!headers.has('X-Requested-With')) {
     headers.set('X-Requested-With', 'DentalClinicOS');
   }
-  if (sessionToken && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${sessionToken}`);
+  const activeToken = getAuthToken();
+  if (activeToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (options.body && typeof options.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');

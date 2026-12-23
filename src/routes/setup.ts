@@ -9,6 +9,7 @@ import {
   currencies,
   exchangeRates,
   localSessions,
+  ownerClaims,
   users,
   workingHours,
 } from '../db/schema.ts';
@@ -20,6 +21,7 @@ import {
 import {
   AUTH_COOKIE_NAME,
   getPermissionsForRole,
+  isRequestAuthenticated,
   requireAuth,
   requirePermission,
   type AuthRequest,
@@ -28,6 +30,12 @@ import { hashPassword, sha256Hex, signJwt, verifyPassword } from '../lib/local-a
 import { appendAuditLog } from '../lib/audit.ts';
 import { createRateLimiter } from '../middleware/rateLimit.ts';
 import { seedFiveSamplePatients } from '../db/seed-local.ts';
+import {
+  getQaTestClinicStatus,
+  isQaTestAccount,
+  isQaTestClinicEnabled,
+  provisionOrResetQaTestClinic,
+} from '../services/qaTestClinic.ts';
 
 export const setupRouter = Router();
 
@@ -108,11 +116,16 @@ async function issueSessionForUser(
     expiresAt,
   });
 
-  setSessionCookie(req, res, token, ttlSeconds);
+  if (rememberMe) {
+    setSessionCookie(req, res, token, ttlSeconds);
+  } else {
+    // Non-remembered sessions stay strictly in memory so a reload requires re-login
+    clearSessionCookie(req, res);
+  }
   return { token, expiresAt, sessionId };
 }
 
-function sanitizeUser(u: typeof users.$inferSelect) {
+function sanitizeUser(u: typeof users.$inferSelect, includePayroll = false) {
   return {
     id: u.id,
     clinicId: u.clinicId,
@@ -123,8 +136,9 @@ function sanitizeUser(u: typeof users.$inferSelect) {
     fullNameAr: u.fullNameAr,
     role: u.role,
     specialty: u.specialty,
-    hourlyRate: u.hourlyRate,
-    hourlyRateCurrency: u.hourlyRateCurrency,
+    ...(includePayroll
+      ? { hourlyRate: u.hourlyRate, hourlyRateCurrency: u.hourlyRateCurrency }
+      : {}),
     isActive: u.isActive,
     preferences: u.preferences ?? {},
     lastLoginAt: u.lastLoginAt,
@@ -132,18 +146,182 @@ function sanitizeUser(u: typeof users.$inferSelect) {
 }
 
 // Public: inspect whether this local installation needs First Run Wizard
-setupRouter.get('/auth/status', async (_req, res) => {
+setupRouter.get('/auth/status', async (req, res) => {
   try {
     const initialized = await hasAnyClinic();
+    const authenticated = initialized ? await isRequestAuthenticated(req) : false;
     res.json({
       initialized,
       needsSetup: !initialized,
+      authenticated,
       offlineMode: true,
       currencies: [...STATIC_CURRENCIES],
     });
   } catch (error) {
     console.error('Auth status check failed:', error);
     res.status(500).json({ error: 'فشل فحص حالة قاعدة البيانات المحلية.' });
+  }
+});
+
+// Preview-only: isolated QA TEST clinic status & provisioning (never touches real clinic rows)
+setupRouter.get('/qa/status', async (_req, res) => {
+  try {
+    const status = await getQaTestClinicStatus();
+    res.json(status);
+  } catch (error) {
+    console.error('QA status check failed:', error);
+    res.json({ enabled: false, exists: false, clinicId: '', managerUsername: '', receptionUsername: '' });
+  }
+});
+
+setupRouter.post('/qa/test-clinic', authLimiter, async (_req, res) => {
+  if (!isQaTestClinicEnabled()) {
+    res.status(403).json({ error: 'QA_TEST_CLINIC_DISABLED:بيئة اختبار الجودة متاحة فقط في المعاينة المحلية.' });
+    return;
+  }
+  try {
+    const result = await provisionOrResetQaTestClinic();
+    res.status(201).json(result);
+  } catch (error) {
+    console.error('QA test clinic provisioning failed:', error);
+    res.status(500).json({ error: 'تعذر تجهيز عيادة اختبار الجودة المعزولة.' });
+  }
+});
+
+function isOwnerClaimEnabled(): boolean {
+  const token = process.env['OWNER_BOOTSTRAP_TOKEN'];
+  return typeof token === 'string' && token.trim().length >= 32;
+}
+
+setupRouter.get('/auth/claim-status', async (_req, res) => {
+  res.json({ enabled: isOwnerClaimEnabled() });
+});
+
+setupRouter.post('/auth/claim-owner', authLimiter, async (req, res) => {
+  if (!isOwnerClaimEnabled()) {
+    res.status(403).json({ error: 'غير متاح' });
+    return;
+  }
+
+  const { email, token, password, confirmPassword } = (req.body ?? {}) as {
+    email?: string;
+    token?: string;
+    password?: string;
+    confirmPassword?: string;
+  };
+
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  const allowedEmail = 'Hamza.456.king@gmail.com'.toLowerCase();
+
+  if (normalizedEmail !== allowedEmail) {
+    res.status(400).json({ error: 'عذراً، بيانات المطالبة غير صالحة.' });
+    return;
+  }
+
+  const expectedToken = process.env['OWNER_BOOTSTRAP_TOKEN'] || '';
+  const inputToken = String(token || '');
+
+  const hashIn = crypto.createHash('sha256').update(inputToken).digest();
+  const hashExp = crypto.createHash('sha256').update(expectedToken).digest();
+  const isTokenValid = hashIn.length === hashExp.length && crypto.timingSafeEqual(hashIn, hashExp);
+
+  if (!isTokenValid) {
+    res.status(400).json({ error: 'عذراً، بيانات المطالبة غير صالحة.' });
+    return;
+  }
+
+  const pwd = String(password || '');
+  if (pwd.length < 8) {
+    res.status(400).json({ error: 'يجب أن تكون كلمة المرور 8 أحرف على الأقل.' });
+    return;
+  }
+  if (pwd !== String(confirmPassword || '')) {
+    res.status(400).json({ error: 'كلمتا المرور غير متطابقتين.' });
+    return;
+  }
+
+  try {
+    await withTx(async (tx) => {
+      const allClinics = await tx.select().from(clinics);
+      if (allClinics.length !== 1) {
+        throw new Error('INVALID_CLINIC_STATE');
+      }
+      const clinic = allClinics[0];
+
+      const existingClaims = await tx
+        .select()
+        .from(ownerClaims)
+        .where(eq(ownerClaims.clinicId, clinic.id))
+        .limit(1);
+      if (existingClaims.length > 0) {
+        throw new Error('CLAIM_CONSUMED');
+      }
+
+      const existingUsers = await tx
+        .select()
+        .from(users)
+        .where(and(eq(users.clinicId, clinic.id), sql`lower(email) = ${normalizedEmail}`))
+        .limit(1);
+      if (existingUsers.length > 0) {
+        throw new Error('USER_EXISTS');
+      }
+
+      const [branch] = await tx
+        .select()
+        .from(branches)
+        .where(eq(branches.clinicId, clinic.id))
+        .limit(1);
+
+      const [newUser] = await tx
+        .insert(users)
+        .values({
+          clinicId: clinic.id,
+          branchId: branch?.id || null,
+          username: 'hamza_owner',
+          email: normalizedEmail,
+          passwordHash: hashPassword(pwd),
+          fullName: 'Dr. Hamza Al-Ahmad',
+          fullNameAr: 'د. حمزة الأحمد',
+          role: 'clinic_admin',
+          isActive: true,
+        })
+        .returning();
+
+      await tx.insert(ownerClaims).values({
+        clinicId: clinic.id,
+        claimedByEmail: normalizedEmail,
+        consumedAt: new Date().toISOString(),
+      });
+
+      const updates: Record<string, any> = {};
+      const targetNameAr = 'عيادة الدكتور حمزة لطب الأسنان';
+      const targetTimezone = 'Asia/Kuwait';
+      if (clinic.nameAr !== targetNameAr) {
+        updates.nameAr = targetNameAr;
+        updates.name = targetNameAr;
+      }
+      if ((clinic as any).timezone !== targetTimezone) {
+        updates.timezone = targetTimezone;
+      }
+      if (Object.keys(updates).length > 0) {
+        await tx.update(clinics).set(updates).where(eq(clinics.id, clinic.id));
+      }
+
+      await appendAuditLog(tx, {
+        clinicId: clinic.id,
+        actorUserId: newUser.id,
+        actorEmail: normalizedEmail,
+        action: 'OWNER_CLAIMED',
+        entityType: 'user',
+        entityId: newUser.id,
+        afterState: { email: normalizedEmail, role: 'clinic_admin' },
+        reason: 'One-time secure owner claim bootstrapped',
+      });
+    });
+
+    res.status(201).json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: 'عذراً، فشلت عملية المطالبة أو تم استهلاكها أو أن الحساب موجود.' });
   }
 });
 
@@ -235,16 +413,28 @@ setupRouter.post('/auth/login', authLimiter, async (req, res) => {
       return;
     }
 
+    if (!isQaTestClinicEnabled() && isQaTestAccount(user)) {
+      verifyPassword(password, DUMMY_PASSWORD_HASH);
+      res.status(401).json({ error: 'بيانات الدخول غير صحيحة.' });
+      return;
+    }
+
     if (!user.isActive) {
       res.status(403).json({ error: 'هذا الحساب معطّل. راجع مدير العيادة.' });
       return;
     }
 
     if (user.lockedUntil && user.lockedUntil > new Date().toISOString()) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 1000),
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
       res.status(423).json({
         error: 'ACCOUNT_LOCKED',
         lockedUntil: user.lockedUntil,
-        message: 'تم قفل الحساب مؤقتاً بعد 5 محاولات خاطئة. حاول بعد 15 دقيقة.',
+        retryAfterSeconds: retryAfterSec,
+        message: 'تم تقييد محاولات الدخول مؤقتاً لأسباب أمنية. يرجى الانتظار ثم المحاولة مجدداً.',
       });
       return;
     }
@@ -252,8 +442,14 @@ setupRouter.post('/auth/login', authLimiter, async (req, res) => {
     const valid = verifyPassword(password, user.passwordHash);
     if (!valid) {
       const nextAttempts = (user.failedLoginAttempts ?? 0) + 1;
-      const lockedUntil =
-        nextAttempts >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null;
+      // Progressive lockout starting after 3 failed attempts:
+      // 3rd -> 30s, 4th -> 2m, 5th+ -> 15m
+      let lockMs = 0;
+      if (nextAttempts === 3) lockMs = 30_000;
+      else if (nextAttempts === 4) lockMs = 2 * 60_000;
+      else if (nextAttempts >= 5) lockMs = 15 * 60_000;
+
+      const lockedUntil = lockMs > 0 ? new Date(Date.now() + lockMs).toISOString() : null;
       await db
         .update(users)
         .set({ failedLoginAttempts: nextAttempts >= 5 ? 0 : nextAttempts, lockedUntil })
@@ -267,10 +463,23 @@ setupRouter.post('/auth/login', authLimiter, async (req, res) => {
         entityId: user.id,
         reason: `Failed login attempt ${nextAttempts}`,
       });
+      if (lockedUntil) {
+        const retryAfterSec = Math.ceil(lockMs / 1000);
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(423).json({
+          error: 'ACCOUNT_LOCKED',
+          lockedUntil,
+          retryAfterSeconds: retryAfterSec,
+          message:
+            nextAttempts >= 5
+              ? 'تم قفل الحساب مؤقتاً بعد عدة محاولات غير ناجحة. يرجى الانتظار 15 دقيقة.'
+              : `تم تقييد المحاولات مؤقتاً لمدة ${retryAfterSec} ثانية بعد ${nextAttempts} محاولات غير ناجحة.`,
+        });
+        return;
+      }
+      // Generic message to avoid revealing which credential field is incorrect
       res.status(401).json({
-        error: lockedUntil
-          ? 'تم قفل الحساب لمدة 15 دقيقة بعد 5 محاولات خاطئة.'
-          : 'بيانات الدخول غير صحيحة.',
+        error: 'بيانات الدخول غير صحيحة.',
       });
       return;
     }
@@ -398,16 +607,24 @@ setupRouter.get('/bootstrap', requireAuth, async (req: AuthRequest, res) => {
       .where(and(eq(exchangeRates.clinicId, clinicId), eq(exchangeRates.isActive, true)))
       .orderBy(desc(exchangeRates.effectiveAt));
 
+    const canSeePayroll =
+      req.clinicUser?.role === 'clinic_admin' || req.clinicUser?.role === 'accountant';
+    const userPayload = req.clinicUser
+      ? canSeePayroll
+        ? req.clinicUser
+        : (({ hourlyRate: _hr, ...rest }) => rest)(req.clinicUser)
+      : undefined;
+
     res.json({
       needsSetup: false,
       clinic,
       branches: clinicBranches,
       chairs: clinicChairs,
       workingHours: clinicHours,
-      staff: staffRows.map(sanitizeUser),
+      staff: staffRows.map((u) => sanitizeUser(u, canSeePayroll)),
       currencies: currencyList,
       exchangeRates: activeRates,
-      user: req.clinicUser,
+      user: userPayload,
       permissions: req.permissions,
     });
   } catch (error) {

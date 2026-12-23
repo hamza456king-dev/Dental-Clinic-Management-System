@@ -23,6 +23,9 @@ import type {
   TreatmentPlan,
 } from '../types/clinic.ts';
 import { formatMoney, t } from '../i18n/translations.ts';
+import { formatStatusLabel, localizeApiError } from '../i18n/statusLabels.ts';
+import { formatDecimalString } from '../lib/decimal.ts';
+import { comparePatientFileNumber, isValidFdiTooth } from '../lib/validation.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
 interface ClinicalExecutionViewProps {
@@ -70,7 +73,7 @@ export function ClinicalExecutionView({
   const [execTooth, setExecTooth] = useState('');
   const [execDuration, setExecDuration] = useState(30);
   const [execPrice, setExecPrice] = useState('');
-  const [execExtLab, setExecExtLab] = useState('0');
+  const [execExtLab, setExecExtLab] = useState('0.00');
 
   // Approval & Reversal modal states
   const [confirmExec, setConfirmExec] = useState<ProcedureExecution | null>(null);
@@ -79,7 +82,12 @@ export function ClinicalExecutionView({
   const [busy, setBusy] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const effectivePatientId = selectedPatientId || patients[0]?.id || '';
+  // Editable template BOM linking state
+  const [bomTemplateId, setBomTemplateId] = useState<string | null>(null);
+  const [bomDraft, setBomDraft] = useState<Array<{ materialId: string; quantityBase: string }>>([]);
+
+  const sortedPatients = [...patients].sort((a, b) => comparePatientFileNumber(a.fileNumber, b.fileNumber));
+  const effectivePatientId = selectedPatientId || sortedPatients[0]?.id || '';
   const effectivePlanTplId = planTemplateId || templates[0]?.id || '';
   const effectiveExecTplId = execTemplateId || templates[0]?.id || '';
 
@@ -150,7 +158,7 @@ export function ClinicalExecutionView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setActionMsg({ type: 'err', text: data.error || 'Failed to create template' });
+        setActionMsg({ type: 'err', text: localizeApiError(data.error || 'Failed to create template', lang) });
       } else {
         setTplCode('');
         setTplNameAr('');
@@ -158,8 +166,49 @@ export function ClinicalExecutionView({
         setShowTemplateForm(false);
         setExecTemplateId(data.template.id);
         setPlanTemplateId(data.template.id);
-        setExecPrice(data.template.defaultPrice);
+        setExecPrice(formatDecimalString(data.template.defaultPrice, 2));
         setActionMsg({ type: 'ok', text: lang === 'ar' ? 'تم إنشاء قالب الإجراء الطبي بنجاح' : 'Procedure template created' });
+        await onRefresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenBomEditor = (tpl: ProcedureTemplate) => {
+    setBomTemplateId(tpl.id);
+    const current = tpl.latestVersion?.materialsSpec ?? [];
+    setBomDraft(
+      current.length > 0
+        ? current.map((s) => ({ materialId: s.materialId, quantityBase: s.quantityBase }))
+        : materials.length > 0
+          ? [{ materialId: materials[0].id, quantityBase: '1' }]
+          : [],
+    );
+  };
+
+  const handleSaveBom = async () => {
+    if (!bomTemplateId) return;
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      const cleaned = bomDraft.filter((r) => r.materialId && r.quantityBase.trim());
+      const res = await authFetch(`/api/v1/procedure-templates/${bomTemplateId}/bom`, {
+        method: 'PUT',
+        body: JSON.stringify({ materialsSpec: cleaned }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionMsg({ type: 'err', text: localizeApiError(d.error, lang) });
+      } else {
+        setBomTemplateId(null);
+        setActionMsg({
+          type: 'ok',
+          text:
+            lang === 'ar'
+              ? 'تم ربط المواد بقالب الإجراء بنجاح (تُخصم بنظام FEFO عند الاعتماد).'
+              : 'Procedure template materials list updated.',
+        });
         await onRefresh();
       }
     } finally {
@@ -170,17 +219,31 @@ export function ClinicalExecutionView({
   const handleCreatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!effectivePatientId || !planTitle.trim() || !effectivePlanTplId) return;
+    if (planTooth.trim() && !isValidFdiTooth(planTooth.trim())) {
+      setActionMsg({
+        type: 'err',
+        text:
+          lang === 'ar'
+            ? 'رقم السن غير صالح وفق ترقيم FDI (الأسنان الدائمة 11–48 أو اللبنية 51–85 فقط).'
+            : 'Invalid FDI tooth number (permanent 11–48 or primary 51–85 only).',
+      });
+      return;
+    }
     setBusy(true);
+    setActionMsg(null);
     try {
       const res = await authFetch('/api/v1/treatment-plans', {
         method: 'POST',
         body: JSON.stringify({
           patientId: effectivePatientId,
           title: planTitle.trim(),
-          items: [{ templateId: effectivePlanTplId, toothNumber: planTooth || undefined, quantity: '1' }],
+          items: [{ templateId: effectivePlanTplId, toothNumber: planTooth.trim() || undefined, quantity: '1' }],
         }),
       });
-      if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionMsg({ type: 'err', text: localizeApiError(data.error, lang) });
+      } else {
         setPlanTitle('');
         setPlanTooth('');
         setActionMsg({
@@ -211,6 +274,16 @@ export function ClinicalExecutionView({
       });
       return;
     }
+    if (execTooth.trim() && !isValidFdiTooth(execTooth.trim())) {
+      setActionMsg({
+        type: 'err',
+        text:
+          lang === 'ar'
+            ? 'رقم السن غير صالح وفق ترقيم FDI (الأسنان الدائمة 11–48 أو اللبنية 51–85 فقط).'
+            : 'Invalid FDI tooth number (permanent 11–48 or primary 51–85 only).',
+      });
+      return;
+    }
     const chosenTpl = templates.find((x) => x.id === effectiveExecTplId);
     const effectivePrice = execPrice.trim() || chosenTpl?.defaultPrice || '0';
     setBusy(true);
@@ -222,7 +295,7 @@ export function ClinicalExecutionView({
           encounterId: encId,
           patientId: effectivePatientId,
           templateId: effectiveExecTplId,
-          toothNumber: execTooth || undefined,
+          toothNumber: execTooth.trim() || undefined,
           durationMinutes: execDuration,
           agreedPrice: effectivePrice,
           currencyCode: 'USD',
@@ -231,7 +304,7 @@ export function ClinicalExecutionView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setActionMsg({ type: 'err', text: data.error || 'Failed to create execution' });
+        setActionMsg({ type: 'err', text: localizeApiError(data.error, lang) });
       } else {
         setActionMsg({
           type: 'ok',
@@ -254,7 +327,7 @@ export function ClinicalExecutionView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setActionMsg({ type: 'err', text: data.error || 'Failed to reserve stock' });
+        setActionMsg({ type: 'err', text: localizeApiError(data.error, lang) });
       } else {
         const count = data.reservations?.length ?? 0;
         setActionMsg({
@@ -287,7 +360,7 @@ export function ClinicalExecutionView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setActionMsg({ type: 'err', text: data.error || 'Failed to approve execution' });
+        setActionMsg({ type: 'err', text: localizeApiError(data.error, lang) });
       } else {
         setActionMsg({
           type: 'ok',
@@ -316,7 +389,7 @@ export function ClinicalExecutionView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setActionMsg({ type: 'err', text: data.error || 'Failed to reverse execution' });
+        setActionMsg({ type: 'err', text: localizeApiError(data.error, lang) });
       } else {
         setActionMsg({
           type: 'ok',
@@ -337,9 +410,9 @@ export function ClinicalExecutionView({
   return (
     <div className="space-y-6">
       {/* Patient selector & Template creator bar */}
-      <div className="rounded-xl border border-[#DCEAF3] bg-white p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <label className="text-xs font-semibold text-[#52677D]">{t(lang, 'patient')}:</label>
+      <div className="rounded-xl border border-[#DCEAF3] bg-white p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 min-w-0 w-full lg:flex-1">
+          <label className="text-xs font-semibold text-[#52677D] shrink-0">{t(lang, 'patient')}:</label>
           <select
             value={effectivePatientId}
             onChange={(e) => {
@@ -347,12 +420,12 @@ export function ClinicalExecutionView({
               setNoteEncounterId('');
             }}
             disabled={patients.length === 0}
-            className="rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm font-medium text-[#142D4E] disabled:bg-[#F1F8FC]"
+            className="w-full max-w-full min-w-0 rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm font-medium text-[#142D4E] disabled:bg-[#F1F8FC]"
           >
-            {patients.length === 0 ? (
+            {sortedPatients.length === 0 ? (
               <option value="">{lang === 'ar' ? 'لا يوجد مرضى مسجلون بعد' : 'No patients registered yet'}</option>
             ) : (
-              patients.map((p) => (
+              sortedPatients.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.fileNumber} — {lang === 'ar' ? p.fullNameAr : p.fullName}
                 </option>
@@ -361,23 +434,36 @@ export function ClinicalExecutionView({
           </select>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
           <button
             type="button"
             onClick={() => setShowTemplateForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3.5 py-2 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
+            className="min-h-[44px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3.5 py-2 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
           >
-            <Plus className="h-3.5 w-3.5 text-[#1686D9]" />
+            <Plus className="h-3.5 w-3.5 text-[#1686D9] shrink-0" />
             <span>{lang === 'ar' ? 'تعريف إجراء طبي' : 'New Procedure Template'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!effectiveExecTplId}
+            onClick={() => {
+              const found = templates.find((x) => x.id === effectiveExecTplId);
+              if (found) handleOpenBomEditor(found);
+            }}
+            className="min-h-[44px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-[#DCEAF3] bg-white px-3.5 py-2 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC] disabled:opacity-50"
+          >
+            <Layers className="h-3.5 w-3.5 text-[#1686D9] shrink-0" />
+            <span>{lang === 'ar' ? 'قائمة المواد المستهلكة للقالب' : 'Template Materials List'}</span>
           </button>
 
           <button
             type="button"
             disabled={!effectivePatientId}
             onClick={handleCreateEncounter}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#BFE3F8] bg-[#EBF6FD] px-3.5 py-2 text-xs font-semibold text-[#0F6EB8] hover:bg-[#DCEFF9] disabled:opacity-50"
+            className="min-h-[44px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-[#BFE3F8] bg-[#EBF6FD] px-3.5 py-2 text-xs font-semibold text-[#0F6EB8] hover:bg-[#DCEFF9] disabled:opacity-50"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5 shrink-0" />
             <span>{lang === 'ar' ? 'فتح زيارة سريرية جديدة' : 'New Encounter'}</span>
           </button>
         </div>
@@ -502,7 +588,7 @@ export function ClinicalExecutionView({
                   <div key={plan.id} className="py-3 first:pt-0 last:pb-0">
                     <div className="flex items-center justify-between">
                       <span className="text-sm font-semibold text-[#142D4E]">{plan.title}</span>
-                      <span className="text-xs text-[#52677D] font-mono">{plan.status}</span>
+                      <span className="text-xs text-[#52677D] font-medium">{formatStatusLabel(plan.status, lang)}</span>
                     </div>
                     <div className="mt-2 space-y-1.5">
                       {plan.items.map((item) => (
@@ -575,7 +661,7 @@ export function ClinicalExecutionView({
               {patientEncounters.flatMap((enc) => enc.notes).map((n) => (
                 <div key={n.id} className="rounded-lg border border-[#DCEAF3] bg-[#F1F8FC]/60 p-3">
                   <div className="flex items-center justify-between text-xs text-[#52677D] mb-1">
-                    <span className="font-mono">v{n.currentVersion} · {n.status}</span>
+                    <span className="font-mono">v{n.currentVersion} · {formatStatusLabel(n.status, lang)}</span>
                     <span>{new Date(n.createdAt).toLocaleDateString()}</span>
                   </div>
                   <p className="text-sm text-[#142D4E] leading-relaxed">{n.content}</p>
@@ -586,14 +672,14 @@ export function ClinicalExecutionView({
         </div>
 
         {/* Column 2: ProcedureExecution (Draft -> Reserve / Approve -> FEFO + Snapshot -> Reversal before Invoice) */}
-        <section className="rounded-xl border border-[#DCEAF3] bg-white p-6 h-fit">
+        <section className="rounded-xl border border-[#DCEAF3] bg-white p-4 sm:p-6 h-fit min-w-0">
           <div className="flex items-center gap-2 mb-4">
             <ClipboardCheck className="h-4 w-4 text-[#1686D9]" />
             <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'procedureExecutions')}</h2>
           </div>
 
-          <form onSubmit={handleCreateExecution} className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6 pb-5 border-b border-[#DCEAF3]">
-            <div className="col-span-2 sm:col-span-4">
+          <form onSubmit={handleCreateExecution} className="grid grid-cols-1 min-[430px]:grid-cols-2 sm:grid-cols-4 gap-3 mb-6 pb-5 border-b border-[#DCEAF3]">
+            <div className="min-[430px]:col-span-2 sm:col-span-4 min-w-0">
               <label className="block text-xs font-medium text-[#52677D] mb-1">
                 {lang === 'ar' ? 'الإجراء الطبي (من المكتبة)' : 'Procedure Template'}
               </label>
@@ -605,9 +691,9 @@ export function ClinicalExecutionView({
                   setExecTemplateId(id);
                   const found = templates.find((tpl) => tpl.id === id);
                   if (found) {
-                    setExecPrice(found.defaultPrice);
+                    setExecPrice(formatDecimalString(found.defaultPrice, 2));
                     setExecDuration(found.latestVersion?.estimatedMinutes ?? 30);
-                    setExecExtLab(found.latestVersion?.estimatedExternalCost ?? '0');
+                    setExecExtLab(formatDecimalString(found.latestVersion?.estimatedExternalCost ?? '0', 2));
                   }
                 }}
                 className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm disabled:bg-[#F1F8FC]"
@@ -649,7 +735,10 @@ export function ClinicalExecutionView({
                 type="text"
                 value={execPrice}
                 onChange={(e) => setExecPrice(e.target.value)}
-                placeholder={templates.find((x) => x.id === effectiveExecTplId)?.defaultPrice || '0.00'}
+                placeholder={(() => {
+                  const found = templates.find((x) => x.id === effectiveExecTplId);
+                  return found ? formatDecimalString(found.defaultPrice, 2) : '0.00';
+                })()}
                 className="w-full rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-sm font-mono tabular-nums"
               />
             </div>
@@ -663,11 +752,11 @@ export function ClinicalExecutionView({
               />
             </div>
 
-            <div className="col-span-2 sm:col-span-4">
+            <div className="min-[430px]:col-span-2 sm:col-span-4">
               <button
                 type="submit"
                 disabled={busy || !effectivePatientId || templates.length === 0}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#142D4E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0D213B] disabled:opacity-50"
+                className="min-h-[44px] sm:min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-[#142D4E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0D213B] disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
                 <span>{lang === 'ar' ? 'تسجيل مسودة تنفيذ إجراء' : 'Create Execution Draft'}</span>
@@ -691,7 +780,7 @@ export function ClinicalExecutionView({
                       </div>
                       <div className="text-xs text-[#52677D] mt-0.5">
                         {getStaffName(ex.dentistId)} · <span className="font-mono">{ex.durationMinutes}m</span> ·{' '}
-                        <span className="font-mono">{ex.status}</span>
+                        <span className="font-medium">{formatStatusLabel(ex.status, lang)}</span>
                       </div>
                     </div>
 
@@ -768,7 +857,7 @@ export function ClinicalExecutionView({
                           </span>
                         </div>
                       )}
-                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                      <div className="grid grid-cols-2 min-[430px]:grid-cols-3 sm:grid-cols-6 gap-2">
                         <div>
                           <div className="text-[#52677D]">{lang === 'ar' ? 'مواد M' : 'Mat (M)'}</div>
                           <div className="font-mono tabular-nums font-medium text-[#142D4E]">
@@ -817,7 +906,82 @@ export function ClinicalExecutionView({
         </section>
       </div>
 
-      <div className="hidden" aria-hidden="true">{materials.length}</div>
+      {bomTemplateId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3">
+          <div className="w-full max-w-[min(512px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-[#DCEAF3] bg-white p-5 sm:p-6 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-[#142D4E]">
+              {lang === 'ar' ? 'ربط قائمة المواد المستهلكة بقالب الإجراء' : 'Link Materials List to Procedure Template'}
+            </h3>
+            <p className="text-xs text-[#52677D]">
+              {lang === 'ar'
+                ? 'عند اعتماد تنفيذ هذا الإجراء، تُخصم المواد المرتبطة تلقائياً بنظام FEFO مع منع الدفعات المنتهية.'
+                : 'Linked materials are automatically consumed via FEFO upon execution approval.'}
+            </p>
+            <div className="space-y-2 max-h-60 overflow-y-auto">
+              {bomDraft.map((row, idx) => (
+                <div key={idx} className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <select
+                    value={row.materialId}
+                    onChange={(e) =>
+                      setBomDraft((prev) => prev.map((r, i) => (i === idx ? { ...r, materialId: e.target.value } : r)))
+                    }
+                    className="flex-1 min-w-[160px] rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs"
+                  >
+                    {materials.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {lang === 'ar' ? m.nameAr : m.name} ({m.baseUnitCode})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={row.quantityBase}
+                    onChange={(e) =>
+                      setBomDraft((prev) => prev.map((r, i) => (i === idx ? { ...r, quantityBase: e.target.value } : r)))
+                    }
+                    placeholder="1"
+                    className="w-20 rounded-lg border border-[#DCEAF3] px-2 py-2 text-xs font-mono text-end"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setBomDraft((prev) => prev.filter((_, i) => i !== idx))}
+                    className="min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] inline-flex items-center justify-center rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-xs text-red-700"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={materials.length === 0}
+              onClick={() =>
+                setBomDraft((prev) => [...prev, { materialId: materials[0]?.id ?? '', quantityBase: '1' }])
+              }
+              className="min-h-[36px] text-xs font-semibold text-[#1686D9] hover:underline disabled:opacity-50"
+            >
+              + {lang === 'ar' ? 'إضافة مادة' : 'Add Material'}
+            </button>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#DCEAF3]">
+              <button
+                type="button"
+                onClick={() => setBomTemplateId(null)}
+                className="min-h-[44px] sm:min-h-[38px] rounded-lg border border-[#DCEAF3] px-4 py-2 text-xs font-semibold text-[#52677D]"
+              >
+                {t(lang, 'cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSaveBom()}
+                className="min-h-[44px] sm:min-h-[38px] rounded-lg bg-[#1686D9] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
+              >
+                {busy ? '...' : t(lang, 'save')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={Boolean(confirmExec)}
@@ -835,10 +999,10 @@ export function ClinicalExecutionView({
       />
 
       {reverseExecTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3">
           <form
             onSubmit={handleReverseExecution}
-            className="w-full max-w-md rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-4 shadow-xl"
+            className="w-full max-w-[min(448px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-[#DCEAF3] bg-white p-5 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-start gap-3">
               <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
@@ -871,14 +1035,14 @@ export function ClinicalExecutionView({
                 type="button"
                 disabled={busy}
                 onClick={() => setReverseExecTarget(null)}
-                className="rounded-lg border border-[#DCEAF3] bg-white px-4 py-2 text-xs font-semibold text-[#52677D] hover:bg-[#F1F8FC]"
+                className="min-h-[44px] sm:min-h-[38px] rounded-lg border border-[#DCEAF3] bg-white px-4 py-2 text-xs font-semibold text-[#52677D] hover:bg-[#F1F8FC]"
               >
                 {t(lang, 'cancel')}
               </button>
               <button
                 type="submit"
                 disabled={busy || !reverseReason.trim()}
-                className="rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                className="min-h-[44px] sm:min-h-[38px] rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
               >
                 {busy ? '...' : t(lang, 'reverseExecution')}
               </button>

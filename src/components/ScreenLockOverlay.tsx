@@ -33,8 +33,8 @@ export function ScreenLockOverlay({ lang, user, onUnlock, onLogout }: ScreenLock
   }
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-md">
-      <div className="w-full max-w-md rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-6 shadow-2xl">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/75 p-3 sm:p-4 backdrop-blur-md">
+      <div className="w-full max-w-[min(28rem,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4 sm:p-6 shadow-2xl">
         <div className="flex flex-col items-center text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--color-primary-soft)] text-[var(--color-primary)]">
             <Lock className="h-6 w-6" />
@@ -42,7 +42,7 @@ export function ScreenLockOverlay({ lang, user, onUnlock, onLogout }: ScreenLock
           <h2 className="mt-4 text-lg font-bold text-[var(--color-text-main)]">
             {isAr ? 'تم قفل الشاشة لعدم النشاط' : 'Session Locked for Security'}
           </h2>
-          <p className="mt-1 text-sm text-[var(--color-text-muted)]">
+          <p className="mt-1 text-sm text-[var(--color-text-muted)] break-all sm:break-normal">
             {isAr ? user.fullNameAr : user.fullName} • {user.email}
           </p>
         </div>
@@ -71,7 +71,7 @@ export function ScreenLockOverlay({ lang, user, onUnlock, onLogout }: ScreenLock
           <button
             type="submit"
             disabled={busy || !password}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--color-primary)] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[var(--color-primary-hover)] disabled:opacity-60"
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--color-primary)] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[var(--color-primary-hover)] disabled:opacity-60"
           >
             <ShieldCheck className="h-4 w-4" />
             {busy ? (isAr ? 'جارٍ التحقق...' : 'Verifying...') : isAr ? 'فتح الجلسة' : 'Unlock Session'}
@@ -80,7 +80,7 @@ export function ScreenLockOverlay({ lang, user, onUnlock, onLogout }: ScreenLock
           <button
             type="button"
             onClick={onLogout}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--color-border)] px-4 py-2 text-xs font-semibold text-[var(--color-text-muted)] transition hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text-main)]"
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--color-border)] px-4 py-2 text-xs font-semibold text-[var(--color-text-muted)] transition hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text-main)]"
           >
             <LogOut className="h-3.5 w-3.5" />
             {isAr ? 'تسجيل الخروج والتبديل لمستخدم آخر' : 'Sign out & switch user'}

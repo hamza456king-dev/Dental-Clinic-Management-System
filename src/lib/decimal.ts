@@ -1,7 +1,54 @@
 /**
  * Exact fixed-point decimal arithmetic module (scale = 6 decimal places = 1,000,000 micro-units).
  * Strictly avoids JavaScript IEEE-754 Float precision errors for financial & inventory math.
+ *
+ * UNIFIED ROUNDING & FX POLICY:
+ * - Rounding method: Half-up fixed-point rounding via BigInt.
+ * - Standard currency precision: 2 decimal places (0.01) for USD and non-SYP currencies;
+ *   0 decimal places (1) for SYP.
+ * - Component & line-level rounding is applied prior to summing totals and subtracting cost
+ *   from revenue so displayed components ALWAYS sum to displayed totals and
+ *   Displayed Price - Displayed Cost === Displayed Profit.
+ * - FX conversions into USD divide directly by the canonical USD -> Foreign rate
+ *   (e.g. SYP -> USD = amount / 15,000) rather than multiplying by a truncated inverse.
  */
+
+export const ACCOUNTING_ROUNDING_POLICY = 'half_up_currency_precision' as const;
+
+export function getCurrencyDecimals(currencyCode?: string | null): number {
+  return currencyCode?.toUpperCase() === 'SYP' ? 0 : 2;
+}
+
+/**
+ * Rounds an exact decimal value half-up to the display precision of the given currency
+ * (2 decimal places for USD, 0 decimal places for SYP).
+ */
+export function roundCurrency(value: string | number, currencyCode = 'USD'): string {
+  return formatScaled(parseDecimal(value), getCurrencyDecimals(currencyCode));
+}
+
+/**
+ * Normalizes a monetary value to its currency rounding precision (half-up at 2 decimals for USD,
+ * 0 decimals for SYP) and formats it with 4 trailing decimals (e.g. '33.3300', '15000.0000')
+ * for consistent database storage without sub-cent residue.
+ */
+export function normalizeCurrencyDb(value: string | number, currencyCode = 'USD'): string {
+  const rounded = roundCurrency(value, currencyCode);
+  return formatScaled(parseDecimal(rounded), 4);
+}
+
+/**
+ * Formats a monetary value for inline validation/rejection messages using currency precision
+ * (never >2 decimal places for USD or >0 for SYP).
+ */
+export function formatPlainCurrency(
+  value: string | number,
+  currencyCode = 'USD',
+  includeCode = true,
+): string {
+  const formatted = formatDecimalString(value, getCurrencyDecimals(currencyCode), false);
+  return includeCode ? `${formatted} ${currencyCode}` : formatted;
+}
 
 const SCALE = 1_000_000n;
 const SCALE_DIGITS = 6;
@@ -53,6 +100,28 @@ export function formatDecimalString(
   const [intStr, fracStr] = unsigned.split('.');
   const groupedInt = intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   return `${negative ? '-' : ''}${groupedInt}${fracStr !== undefined ? `.${fracStr}` : ''}`;
+}
+
+/**
+ * Formats an FX rate cleanly for display:
+ * - Inserts thousands separators on the integer part (15000.000000 -> '15,000')
+ * - Strips trailing zeros in the fractional part (15250.500000 -> '15,250.5')
+ * - Preserves real non-zero decimals without rounding them away.
+ */
+export function formatFxRateDisplay(
+  value: string | number | null | undefined,
+  maxDecimals = 6,
+  useGrouping = true,
+): string {
+  if (value === null || value === undefined || value === '') return '—';
+  const scaled = parseDecimal(value);
+  const raw = formatScaled(scaled, maxDecimals);
+  const negative = raw.startsWith('-');
+  const unsigned = negative ? raw.slice(1) : raw;
+  const [intStr, fracStr = ''] = unsigned.split('.');
+  const trimmedFrac = fracStr.replace(/0+$/, '');
+  const intFormatted = useGrouping ? intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ',') : intStr;
+  return `${negative ? '-' : ''}${intFormatted}${trimmedFrac ? `.${trimmedFrac}` : ''}`;
 }
 
 export function addDec(a: string | number, b: string | number, decimals = 4): string {

@@ -196,6 +196,27 @@ export async function restoreDatabaseFromBackup(filename: string): Promise<{
     // ignore
   }
 
+  const stagedPath = `${DB_PATH}.restore.tmp`;
+  fs.copyFileSync(sourcePath, stagedPath);
+  const fd = fs.openSync(stagedPath, 'r+');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const stagedConn = new Database(stagedPath, { readonly: true });
+  let stagedOk = false;
+  try {
+    stagedOk = isSqliteIntegrityOk(stagedConn);
+  } finally {
+    stagedConn.close();
+  }
+  if (!stagedOk) {
+    fs.unlinkSync(stagedPath);
+    throw new Error('BACKUP_INTEGRITY_CHECK_FAILED');
+  }
+
   for (const suffix of ['-wal', '-shm']) {
     const side = `${DB_PATH}${suffix}`;
     if (fs.existsSync(side)) {
@@ -203,8 +224,11 @@ export async function restoreDatabaseFromBackup(filename: string): Promise<{
     }
   }
 
-  fs.copyFileSync(sourcePath, DB_PATH);
+  fs.renameSync(stagedPath, DB_PATH);
   reopenDatabase();
+  if (!isSqliteIntegrityOk()) {
+    throw new Error('BACKUP_INTEGRITY_CHECK_FAILED');
+  }
   runMigrations();
 
   return {

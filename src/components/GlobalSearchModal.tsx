@@ -74,14 +74,14 @@ export function GlobalSearchModal({
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-start justify-center bg-slate-950/50 px-4 pt-[12vh] backdrop-blur-sm"
+      className="fixed inset-0 z-[90] flex items-start justify-center bg-slate-950/50 px-3 sm:px-4 pt-[6vh] sm:pt-[12vh] backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] shadow-2xl"
+        className="flex w-full max-w-[min(42rem,calc(100vw-24px))] max-h-[calc(100dvh-24px)] flex-col overflow-hidden rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 border-b border-[var(--color-border)] px-4 py-3">
+        <div className="flex items-center gap-3 border-b border-[var(--color-border)] px-3 sm:px-4 py-2.5 sm:py-3">
           <Search className="h-5 w-5 shrink-0 text-[var(--color-text-muted)]" />
           <input
             ref={inputRef}
@@ -92,22 +92,22 @@ export function GlobalSearchModal({
                 ? 'ابحث عن مريض، رقم ملف، هاتف، فاتورة، موعد، أو مادة...'
                 : 'Search patients, file numbers, phone, invoices, appointments, materials...'
             }
-            className="w-full bg-transparent text-sm text-[var(--color-text-main)] outline-none placeholder:text-[var(--color-text-muted)]"
+            className="min-w-0 w-full bg-transparent text-sm text-[var(--color-text-main)] outline-none placeholder:text-[var(--color-text-muted)]"
           />
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text-main)]"
-            aria-label="Close"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-[var(--color-text-muted)] hover:bg-[var(--color-surface-subtle)] hover:text-[var(--color-text-main)]"
+            aria-label={isAr ? 'إغلاق' : 'Close'}
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="max-h-[60vh] overflow-y-auto p-3">
+        <div className="flex-1 max-h-[60vh] overflow-y-auto p-3">
           {loading && (
             <div className="py-6 text-center text-xs text-[var(--color-text-muted)]">
-              {isAr ? 'جارٍ البحث المحلي السريع (FTS5)...' : 'Searching local database (FTS5)...'}
+              {isAr ? 'جارٍ البحث المحلي السريع...' : 'Searching local records...'}
             </div>
           )}
 
@@ -132,9 +132,9 @@ export function GlobalSearchModal({
                       onSelectPatient(p.id);
                       onClose();
                     }}
-                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
                   >
-                    <div>
+                    <div className="min-w-0">
                       <div className="text-sm font-semibold text-[var(--color-text-main)]">
                         {isAr ? p.full_name_ar : p.full_name}
                       </div>
@@ -168,9 +168,9 @@ export function GlobalSearchModal({
                       onSelectPatient(inv.patient_id);
                       onClose();
                     }}
-                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
                   >
-                    <div>
+                    <div className="min-w-0">
                       <div className="font-mono text-sm font-semibold text-[var(--color-text-main)]">{inv.invoice_number}</div>
                       <div className="text-xs text-[var(--color-text-muted)]">{inv.patient_name}</div>
                     </div>
@@ -203,9 +203,9 @@ export function GlobalSearchModal({
                       onSelectPatient(a.patient_id);
                       onClose();
                     }}
-                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
                   >
-                    <div>
+                    <div className="min-w-0">
                       <div className="text-sm font-semibold text-[var(--color-text-main)]">{a.patient_name}</div>
                       <div className="text-xs text-[var(--color-text-muted)]">{a.reason}</div>
                     </div>
@@ -233,12 +233,12 @@ export function GlobalSearchModal({
                       onNavigateTab('inventory');
                       onClose();
                     }}
-                    className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-start transition hover:bg-[var(--color-primary-soft)]"
                   >
-                    <div className="text-sm font-medium text-[var(--color-text-main)]">
+                    <div className="min-w-0 text-sm font-medium text-[var(--color-text-main)]">
                       {isAr ? m.name_ar : m.name}
                     </div>
-                    <span className="font-mono text-xs text-[var(--color-text-muted)]">{m.sku}</span>
+                    <span className="shrink-0 font-mono text-xs text-[var(--color-text-muted)]">{m.sku}</span>
                   </button>
                 ))}
               </div>
@@ -246,8 +246,8 @@ export function GlobalSearchModal({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-4 py-2 text-[11px] text-[var(--color-text-muted)]">
-          <span>{isAr ? 'بحث محلي فوري بدون إنترنت (SQLite FTS5)' : 'Instant offline search (SQLite FTS5)'}</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-4 py-2 text-[11px] text-[var(--color-text-muted)]">
+          <span>{isAr ? 'بحث محلي فوري داخل سجلات العيادة' : 'Instant local clinic search'}</span>
           <span className="font-mono">ESC {isAr ? 'للإغلاق' : 'to close'}</span>
         </div>
       </div>

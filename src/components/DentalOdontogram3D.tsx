@@ -26,6 +26,7 @@ import type {
 } from '../types/clinic.ts';
 import { Odontogram } from './Odontogram.tsx';
 import { apiJson } from '../lib/api.ts';
+import { formatDecimalString } from '../lib/decimal.ts';
 
 interface DentalOdontogram3DProps {
   lang: Lang;
@@ -314,7 +315,9 @@ export function DentalOdontogram3D({
   const [surfaces, setSurfaces] = useState<string[]>(['O']);
   const [status, setStatus] = useState<'current' | 'planned' | 'in_progress' | 'completed'>('completed');
   const [templateId, setTemplateId] = useState<string>(templates[0]?.id || '');
-  const [priceUsd, setPriceUsd] = useState<string>(templates[0]?.defaultPrice || '45.00');
+  const [priceUsd, setPriceUsd] = useState<string>(
+    templates[0]?.defaultPrice ? formatDecimalString(templates[0].defaultPrice, 2) : '45.00',
+  );
   const [notes, setNotes] = useState('');
   const [addToDraftInvoice, setAddToDraftInvoice] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -349,7 +352,7 @@ export function DentalOdontogram3D({
   useEffect(() => {
     if (!templateId && templates.length > 0) {
       setTemplateId(templates[0].id);
-      setPriceUsd(templates[0].defaultPrice);
+      setPriceUsd(formatDecimalString(templates[0].defaultPrice, 2));
     }
   }, [templates, templateId]);
 
@@ -895,60 +898,61 @@ export function DentalOdontogram3D({
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
       {/* 3D Interactive Viewport */}
-      <div className="xl:col-span-8 flex flex-col gap-3">
-        <div className="relative h-[460px] sm:h-[520px] w-full overflow-hidden rounded-2xl border border-[var(--color-border)] bg-[radial-gradient(ellipse_at_50%_40%,#EAF4FC_0%,#D2E6F6_65%,#BDD8EE_100%)] dark:bg-[radial-gradient(ellipse_at_50%_40%,#1F334D_0%,#132234_65%,#0D1724_100%)]">
-          {/* Top-left subtle mode controls */}
-          <div className="absolute top-3 start-3 z-20 flex flex-wrap items-center gap-1.5">
-            {(['adult', 'pediatric', 'mixed'] as const).map((d) => (
+      <div className="xl:col-span-8 flex flex-col gap-3 min-w-0">
+        <div className="relative h-[380px] min-[430px]:h-[440px] sm:h-[520px] w-full overflow-hidden rounded-2xl border border-[var(--color-border)] bg-[radial-gradient(ellipse_at_50%_40%,#EAF4FC_0%,#D2E6F6_65%,#BDD8EE_100%)] dark:bg-[radial-gradient(ellipse_at_50%_40%,#1F334D_0%,#132234_65%,#0D1724_100%)]">
+          {/* Unified Top Overlay Controls (no overlap at 360px) */}
+          <div className="absolute inset-x-2.5 top-2.5 z-20 flex flex-wrap items-center justify-between gap-1.5 pointer-events-none">
+            <div className="flex flex-wrap items-center gap-1 pointer-events-auto">
+              {(['adult', 'pediatric', 'mixed'] as const).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDentition(d)}
+                  className={`min-h-[34px] rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                    dentition === d
+                      ? 'border-[var(--color-primary)] bg-[var(--color-primary)] text-white'
+                      : 'border-[var(--color-border)] bg-[var(--color-surface)]/95 text-[var(--color-text-main)]'
+                  }`}
+                >
+                  {d === 'adult' ? (isAr ? 'دائمة (32)' : 'Adult (32)') : d === 'pediatric' ? (isAr ? 'لبنية (20)' : 'Primary (20)') : isAr ? 'مختلطة' : 'Mixed'}
+                </button>
+              ))}
               <button
-                key={d}
                 type="button"
-                onClick={() => setDentition(d)}
-                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                  dentition === d
-                    ? 'border-[var(--color-primary)] bg-[var(--color-primary)] text-white'
-                    : 'border-[var(--color-border)] bg-[var(--color-surface)]/95 text-[var(--color-text-main)]'
-                }`}
+                onClick={() => setScheme((s) => (s === 'FDI' ? 'Universal' : 'FDI'))}
+                className="min-h-[34px] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 px-2 py-1 font-mono text-[11px] font-semibold text-[var(--color-text-main)]"
               >
-                {d === 'adult' ? (isAr ? 'دائمة (32)' : 'Adult (32)') : d === 'pediatric' ? (isAr ? 'لبنية (20)' : 'Primary (20)') : isAr ? 'مختلطة' : 'Mixed'}
+                {scheme}
               </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => setScheme((s) => (s === 'FDI' ? 'Universal' : 'FDI'))}
-              className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--color-text-main)]"
-            >
-              {scheme}
-            </button>
-          </div>
+            </div>
 
-          {/* Top-right 2D switch + Undo/Redo */}
-          <div className="absolute top-3 end-3 z-20 flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={undoStack.length === 0}
-              onClick={handleUndo}
-              title={isAr ? 'تراجع' : 'Undo'}
-              className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 p-1.5 text-[var(--color-text-main)] disabled:opacity-40"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              disabled={redoStack.length === 0}
-              onClick={handleRedo}
-              title={isAr ? 'إعادة' : 'Redo'}
-              className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 p-1.5 text-[var(--color-text-main)] disabled:opacity-40"
-            >
-              <Redo2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMode('2d')}
-              className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 px-2.5 py-1 text-[11px] font-semibold text-[var(--color-text-main)]"
-            >
-              {isAr ? 'عرض 2D كلاسيكي' : '2D Fallback'}
-            </button>
+            <div className="flex items-center gap-1 pointer-events-auto">
+              <button
+                type="button"
+                disabled={undoStack.length === 0}
+                onClick={handleUndo}
+                title={isAr ? 'تراجع' : 'Undo'}
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 p-1.5 text-[var(--color-text-main)] disabled:opacity-40"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={redoStack.length === 0}
+                onClick={handleRedo}
+                title={isAr ? 'إعادة' : 'Redo'}
+                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 p-1.5 text-[var(--color-text-main)] disabled:opacity-40"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => switchMode('2d')}
+                className="min-h-[34px] rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)]/95 px-2 py-1 text-[11px] font-semibold text-[var(--color-text-main)] whitespace-nowrap"
+              >
+                {isAr ? 'عرض 2D كلاسيكي' : '2D Fallback'}
+              </button>
+            </div>
           </div>
 
           {/* WebGL Canvas Mount */}
@@ -972,7 +976,7 @@ export function DentalOdontogram3D({
           )}
 
           {/* Collapsible Bottom Control Dock (no backdrop-blur over WebGL) */}
-          <div className="absolute bottom-3 left-1/2 z-20 -translate-x-1/2 w-[calc(100%-24px)] max-w-3xl">
+          <div className="absolute bottom-2.5 left-1/2 z-20 -translate-x-1/2 w-[calc(100%-16px)] max-w-3xl">
             <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)]/95 shadow-lg">
               <div className="flex items-center justify-between px-3 py-1.5">
                 <div className="flex flex-wrap items-center gap-1">
@@ -1080,7 +1084,7 @@ export function DentalOdontogram3D({
             <span>{isAr ? 'الشريط الزمني لحالة الأسنان' : 'Historical Chart Timeline'}</span>
           </div>
           {sortedDates.length > 0 ? (
-            <div className="flex flex-1 min-w-[220px] items-center gap-3">
+            <div className="flex flex-wrap flex-1 min-w-0 sm:min-w-[220px] items-center gap-3">
               <input
                 type="range"
                 min={0}
@@ -1155,8 +1159,8 @@ export function DentalOdontogram3D({
           </div>
 
           {/* 5-Surface Clickable SVG Map */}
-          <div className="flex items-center justify-between gap-4 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-3">
-            <div className="text-xs space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-3">
+            <div className="text-xs space-y-1 min-w-0">
               <div className="font-semibold text-[var(--color-text-main)]">
                 {isAr ? 'خريطة الأسطح الخمسة' : '5-Surface Map'}
               </div>
@@ -1226,8 +1230,8 @@ export function DentalOdontogram3D({
           </div>
 
           {/* Condition & Status */}
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
+          <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2.5">
+            <div className="min-w-0">
               <label className="mb-1 block text-[11px] font-semibold text-[var(--color-text-muted)]">
                 {isAr ? 'الحالة السريرية' : 'Condition'}
               </label>
@@ -1243,7 +1247,7 @@ export function DentalOdontogram3D({
                 ))}
               </select>
             </div>
-            <div>
+            <div className="min-w-0">
               <label className="mb-1 block text-[11px] font-semibold text-[var(--color-text-muted)]">
                 {isAr ? 'حالة الإجراء' : 'Status'}
               </label>
@@ -1262,8 +1266,8 @@ export function DentalOdontogram3D({
 
           {/* Linked Procedure Template & Price */}
           {templates.length > 0 && status !== 'current' && (
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="col-span-2">
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-3 gap-2.5">
+              <div className="min-[430px]:col-span-2 min-w-0">
                 <label className="mb-1 block text-[11px] font-semibold text-[var(--color-text-muted)]">
                   {isAr ? 'الإجراء العلاجي المرتبط' : 'Procedure Template'}
                 </label>
@@ -1273,7 +1277,7 @@ export function DentalOdontogram3D({
                     const id = e.target.value;
                     setTemplateId(id);
                     const found = templates.find((t) => t.id === id);
-                    if (found) setPriceUsd(found.defaultPrice);
+                    if (found) setPriceUsd(formatDecimalString(found.defaultPrice, 2));
                   }}
                   className="w-full rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-2.5 py-2 text-xs outline-none focus:border-[var(--color-primary)]"
                 >

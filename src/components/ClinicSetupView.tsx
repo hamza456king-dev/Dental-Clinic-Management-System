@@ -3,6 +3,7 @@ import { AlertCircle, Building2, Globe, LogOut, Mail } from 'lucide-react';
 import { authFetch, logOut } from '../lib/firebase.ts';
 import type { Lang } from '../types/clinic.ts';
 import { t } from '../i18n/translations.ts';
+import { localizeApiError } from '../i18n/statusLabels.ts';
 import { DentalBrandMark } from './DentalBrandMark.tsx';
 import type { RegistrationDraft } from './AuthGate.tsx';
 
@@ -86,7 +87,7 @@ export function ClinicSetupView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setErrorMsg(data.message || data.error || 'Setup initialization failed');
+        setErrorMsg(localizeApiError(data.message || data.error || 'Setup initialization failed', lang));
         return;
       }
       await onCompleted();

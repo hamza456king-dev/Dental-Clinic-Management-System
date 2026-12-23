@@ -1,11 +1,13 @@
+import crypto from 'node:crypto';
 import fs from 'fs';
 import { Router } from 'express';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { DB_PATH, db, isSqliteIntegrityOk, sqlite, withTx } from '../db/index.ts';
 import {
   branches,
   chairs,
   clinics,
+  idempotencyKeys,
   medicalHistories,
   odontograms,
   patients,
@@ -13,6 +15,16 @@ import {
 import { createDatabaseBackup, listBackups, restoreDatabaseFromBackup } from '../db/backup.ts';
 import { verifyAuditChain, appendAuditLog } from '../lib/audit.ts';
 import { seedFiveSamplePatients } from '../db/seed-local.ts';
+import {
+  comparePatientFileNumber,
+  isValidPhone,
+  isWithinLength,
+  normalizePhoneForCompare,
+  TEXT_LIMITS,
+  validateBloodType,
+  validatePastOrTodayDob,
+  validatePatientGender,
+} from '../lib/validation.ts';
 import {
   hasPermission,
   requireAnyPermission,
@@ -90,7 +102,13 @@ systemRouter.post('/system/backups', requirePermission('clinic:manage'), async (
       entityId: record.filename,
       afterState: record,
     });
-    res.status(201).json({ backup: record });
+    const backups = await listBackups();
+    res.status(201).json({
+      backup: record,
+      backups,
+      backupCount: backups.length,
+      lastBackupAt: backups[0]?.createdAt ?? null,
+    });
   } catch (error) {
     console.error('Create backup failed:', error);
     res.status(500).json({ error: 'Failed to create local database backup.' });
@@ -104,7 +122,14 @@ systemRouter.post(
     try {
       const filename = String(req.params.filename);
       const result = await restoreDatabaseFromBackup(filename);
-      res.json({ restored: true, ...result });
+      const backups = await listBackups();
+      res.json({
+        restored: true,
+        ...result,
+        backups,
+        backupCount: backups.length,
+        lastBackupAt: backups[0]?.createdAt ?? null,
+      });
     } catch (error) {
       console.error('Restore backup failed:', error);
       res.status(400).json({ error: error instanceof Error ? error.message : 'Restore failed.' });
@@ -137,11 +162,186 @@ systemRouter.post('/system/seed-sample', requirePermission('clinic:manage'), asy
       res.status(400).json({ error: 'Branch and dental chair must exist before seeding sample patients.' });
       return;
     }
-    const outcome = await seedFiveSamplePatients(clinicId, branch.id, chair.id, req.clinicUser!.id);
+    const outcome = await seedFiveSamplePatients(clinicId, branch.id, chair.id, req.clinicUser!.id, {
+      allowWithRealPatients: true,
+    });
     res.json({ ok: true, ...outcome });
   } catch (error) {
     console.error('Sample seed failed:', error);
-    res.status(500).json({ error: 'Failed to load sample patients.' });
+    res.status(500).json({ error: 'تعذر تحميل البيانات النموذجية.' });
+  }
+});
+
+// Purge ONLY sample patients (patients.is_sample = 1) and their dependent records safely
+systemRouter.post('/system/sample-data/purge', requirePermission('clinic:manage'), async (req: AuthRequest, res) => {
+  try {
+    const clinicId = req.clinicId!;
+    const { confirm } = req.body as { confirm?: string };
+    if (confirm !== 'DELETE_SAMPLE_DATA') {
+      res.status(400).json({ error: 'يرجى تأكيد الحذف الصريح قبل مسح البيانات النموذجية.' });
+      return;
+    }
+
+    const purgedCount = await withTx(async (tx) => {
+      const sampleRows = sqlite
+        .prepare('SELECT id FROM patients WHERE clinic_id = ? AND is_sample = 1')
+        .all(clinicId) as Array<{ id: string }>;
+      if (sampleRows.length === 0) return 0;
+
+      const ids = sampleRows.map((r) => r.id);
+      const placeholders = ids.map(() => '?').join(',');
+
+      sqlite.prepare(`DELETE FROM cash_ledger_entries WHERE clinic_id = ? AND reference_type = 'refund' AND reference_id IN (SELECT id FROM refunds WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM refunds WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM credit_notes WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM cash_ledger_entries WHERE clinic_id = ? AND reference_type = 'payment' AND (reference_id IN (SELECT id FROM payments WHERE clinic_id = ? AND patient_id IN (${placeholders})) OR reference_id IN (SELECT id FROM patient_invoices WHERE clinic_id = ? AND patient_id IN (${placeholders})))`).run(clinicId, clinicId, ...ids, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM payments WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM invoice_lines WHERE clinic_id = ? AND invoice_id IN (SELECT id FROM patient_invoices WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM patient_invoices WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM cost_snapshots WHERE clinic_id = ? AND execution_id IN (SELECT id FROM procedure_executions WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM material_consumptions WHERE clinic_id = ? AND execution_id IN (SELECT id FROM procedure_executions WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM execution_staff_times WHERE clinic_id = ? AND execution_id IN (SELECT id FROM procedure_executions WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM stock_reservations WHERE clinic_id = ? AND execution_id IN (SELECT id FROM procedure_executions WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM procedure_executions WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM cost_estimate_items WHERE estimate_id IN (SELECT id FROM cost_estimates WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM cost_estimates WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM treatment_plan_items WHERE clinic_id = ? AND plan_id IN (SELECT id FROM treatment_plans WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM treatment_plans WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM clinical_note_versions WHERE clinic_id = ? AND clinical_note_id IN (SELECT id FROM clinical_notes WHERE clinic_id = ? AND encounter_id IN (SELECT id FROM encounters WHERE clinic_id = ? AND patient_id IN (${placeholders})))`).run(clinicId, clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM clinical_notes WHERE clinic_id = ? AND encounter_id IN (SELECT id FROM encounters WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM diagnoses WHERE clinic_id = ? AND encounter_id IN (SELECT id FROM encounters WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM vital_signs WHERE clinic_id = ? AND encounter_id IN (SELECT id FROM encounters WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM tooth_history_events WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM tooth_findings WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM odontograms WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM consents WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM prescriptions WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM attachments WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM encounters WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM notification_delivery_logs WHERE clinic_id = ? AND job_id IN (SELECT id FROM notification_jobs WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM notification_jobs WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM patient_notification_preferences WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM appointment_status_history WHERE clinic_id = ? AND appointment_id IN (SELECT id FROM appointments WHERE clinic_id = ? AND patient_id IN (${placeholders}))`).run(clinicId, clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM appointments WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM allergies WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM patient_medications WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM medical_history_versions WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM medical_histories WHERE clinic_id = ? AND patient_id IN (${placeholders})`).run(clinicId, ...ids);
+      sqlite.prepare(`DELETE FROM patients WHERE clinic_id = ? AND is_sample = 1`).run(clinicId);
+
+      // Recompute cash account balances cleanly from remaining ledger entries
+      const cashRows = sqlite
+        .prepare('SELECT id FROM cash_accounts WHERE clinic_id = ?')
+        .all(clinicId) as Array<{ id: string }>;
+      for (const acc of cashRows) {
+        const ledgerSum = sqlite
+          .prepare('SELECT COALESCE(SUM(CAST(amount AS REAL)), 0) AS total FROM cash_ledger_entries WHERE clinic_id = ? AND cash_account_id = ?')
+          .get(clinicId, acc.id) as { total: number };
+        sqlite
+          .prepare('UPDATE cash_accounts SET current_balance = ? WHERE id = ? AND clinic_id = ?')
+          .run(Number(ledgerSum.total || 0).toFixed(4), acc.id, clinicId);
+      }
+
+      await appendAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'SAMPLE_DATA_PURGED',
+        entityType: 'clinic',
+        entityId: clinicId,
+        afterState: { purgedPatients: ids.length },
+      });
+
+      return ids.length;
+    });
+
+    res.json({ ok: true, purgedPatients: purgedCount });
+  } catch (error) {
+    console.error('Purge sample data failed:', error);
+    res.status(500).json({ error: 'تعذر حذف البيانات النموذجية.' });
+  }
+});
+
+// Strict-confirmation local clinic transactional reset (takes pre_restore backup first)
+systemRouter.post('/system/reset-clinic', requirePermission('clinic:manage'), async (req: AuthRequest, res) => {
+  try {
+    const clinicId = req.clinicId!;
+    const { confirm } = req.body as { confirm?: string };
+    if (confirm !== 'RESET_LOCAL_CLINIC') {
+      res.status(400).json({ error: 'يجب كتابة RESET_LOCAL_CLINIC للتأكيد النهائي قبل إعادة تعيين بيانات العيادة.' });
+      return;
+    }
+
+    const safetyBackup = await createDatabaseBackup('pre_restore');
+
+    await withTx(async (tx) => {
+      const scopedTables = [
+        'refunds',
+        'credit_notes',
+        'cash_ledger_entries',
+        'cash_shift_closings',
+        'payments',
+        'invoice_lines',
+        'patient_invoices',
+        'expenses',
+        'cost_snapshots',
+        'material_consumptions',
+        'execution_staff_times',
+        'procedure_executions',
+        'treatment_plan_items',
+        'treatment_plans',
+        'clinical_note_versions',
+        'clinical_notes',
+        'diagnoses',
+        'vital_signs',
+        'encounters',
+        'notification_delivery_logs',
+        'notification_jobs',
+        'patient_notification_preferences',
+        'appointment_status_history',
+        'appointments',
+        'tooth_history_events',
+        'tooth_findings',
+        'odontograms',
+        'consents',
+        'prescriptions',
+        'attachments',
+        'allergies',
+        'patient_medications',
+        'medical_history_versions',
+        'medical_histories',
+        'patients',
+        'stock_movements',
+        'stock_reservations',
+        'lots',
+        'goods_receipts',
+        'purchase_invoice_lines',
+        'purchase_invoices',
+      ];
+      for (const tbl of scopedTables) {
+        try {
+          sqlite.prepare(`DELETE FROM ${tbl} WHERE clinic_id = ?`).run(clinicId);
+        } catch {
+          // Table may not exist in older schema versions
+        }
+      }
+      sqlite.prepare('UPDATE cash_accounts SET current_balance = ? WHERE clinic_id = ?').run('0.0000', clinicId);
+
+      await appendAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'CLINIC_LOCAL_RESET',
+        entityType: 'clinic',
+        entityId: clinicId,
+        afterState: { safetyBackup: safetyBackup.filename },
+      });
+    });
+
+    res.json({ ok: true, safetyBackup });
+  } catch (error) {
+    console.error('Reset clinic failed:', error);
+    res.status(500).json({ error: 'تعذر إعادة تعيين بيانات العيادة.' });
   }
 });
 
@@ -229,7 +429,11 @@ systemRouter.get(
       }
 
       const like = `%${rawQ}%`;
-      let patientHits: unknown[] = [];
+      const qDigits = normalizePhoneForCompare(rawQ);
+      const patientHitsMap = new Map<
+        string,
+        { id: string; file_number: string; full_name: string; full_name_ar: string; phone: string; blood_type: string | null }
+      >();
 
       if (canPatients) {
         // Try FTS5 prefix search safely (strip special FTS syntax characters)
@@ -243,32 +447,75 @@ systemRouter.get(
 
         if (sanitizedFts) {
           try {
-            patientHits = sqlite
+            const ftsRows = sqlite
               .prepare(
                 `SELECT p.id, p.file_number, p.full_name, p.full_name_ar, p.phone, p.blood_type
                  FROM patients_fts f
                  JOIN patients p ON p.id = f.patient_id
-                 WHERE patients_fts MATCH ? AND p.clinic_id = ?
-                 LIMIT 10`,
+                 WHERE patients_fts MATCH ? AND p.clinic_id = ? AND p.archived_at IS NULL
+                 LIMIT 15`,
               )
-              .all(sanitizedFts, clinicId);
+              .all(sanitizedFts, clinicId) as Array<{
+                id: string;
+                file_number: string;
+                full_name: string;
+                full_name_ar: string;
+                phone: string;
+                blood_type: string | null;
+              }>;
+            for (const row of ftsRows) patientHitsMap.set(row.id, row);
           } catch {
             // fallback below if FTS query syntax rejected
           }
         }
 
-        if (patientHits.length === 0) {
-          patientHits = sqlite
+        const likeRows = sqlite
+          .prepare(
+            `SELECT id, file_number, full_name, full_name_ar, phone, blood_type
+             FROM patients
+             WHERE clinic_id = ? AND archived_at IS NULL
+               AND (full_name_ar LIKE ? OR full_name LIKE ? OR phone LIKE ? OR file_number LIKE ?)
+             LIMIT 15`,
+          )
+          .all(clinicId, like, like, like, like) as Array<{
+            id: string;
+            file_number: string;
+            full_name: string;
+            full_name_ar: string;
+            phone: string;
+            blood_type: string | null;
+          }>;
+        for (const row of likeRows) {
+          if (!patientHitsMap.has(row.id)) patientHitsMap.set(row.id, row);
+        }
+
+        if (qDigits.length >= 3) {
+          const phoneDigitsLike = `%${qDigits}%`;
+          const normPhoneRows = sqlite
             .prepare(
               `SELECT id, file_number, full_name, full_name_ar, phone, blood_type
                FROM patients
-               WHERE clinic_id = ?
-                 AND (full_name_ar LIKE ? OR full_name LIKE ? OR phone LIKE ? OR file_number LIKE ?)
-               LIMIT 10`,
+               WHERE clinic_id = ? AND archived_at IS NULL
+                 AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ?
+               LIMIT 15`,
             )
-            .all(clinicId, like, like, like, like);
+            .all(clinicId, phoneDigitsLike) as Array<{
+              id: string;
+              file_number: string;
+              full_name: string;
+              full_name_ar: string;
+              phone: string;
+              blood_type: string | null;
+            }>;
+          for (const row of normPhoneRows) {
+            if (!patientHitsMap.has(row.id)) patientHitsMap.set(row.id, row);
+          }
         }
       }
+
+      const patientHits = Array.from(patientHitsMap.values())
+        .sort((a, b) => comparePatientFileNumber(a.file_number, b.file_number))
+        .slice(0, 15);
 
       const invoiceHits = canInvoices
         ? sqlite
@@ -319,25 +566,34 @@ systemRouter.get(
 );
 
 // ---------------------------------------------------------------------------
-// 6. CSV PATIENT IMPORT
+// 6. CSV PATIENT IMPORT (Strict Server Validation, Deduplication & Reporting)
 // ---------------------------------------------------------------------------
+interface CsvRejectedRow {
+  rowNumber: number;
+  reasons: string[];
+  reasonText: string;
+}
+
 systemRouter.post(
   '/patients/import-csv',
   requirePermission('patients:write'),
   async (req: AuthRequest, res) => {
     try {
       const clinicId = req.clinicId!;
+      const optionalKeyRaw = (req.header('Idempotency-Key') ?? '').trim();
+      const optionalKey = optionalKeyRaw && optionalKeyRaw.length <= 128 ? optionalKeyRaw : null;
+
       const { csvText } = req.body as { csvText: string };
       if (!csvText || typeof csvText !== 'string' || !csvText.trim()) {
-        res.status(400).json({ error: 'CSV content is empty.' });
+        res.status(400).json({ error: 'محتوى ملف CSV فارغ.' });
         return;
       }
       if (csvText.length > 5 * 1024 * 1024) {
-        res.status(400).json({ error: 'CSV file exceeds maximum allowed size (5 MB).' });
+        res.status(400).json({ error: 'يتجاوز حجم ملف CSV الحد الأقصى المسموح به (5 ميغابايت).' });
         return;
       }
 
-      const parseCsvRow = (line: string): string[] => {
+      const parseCsvRow = (line: string): { cols: string[]; unterminatedQuotes: boolean } => {
         const result: string[] = [];
         let cur = '';
         let inQuotes = false;
@@ -362,7 +618,7 @@ systemRouter.post(
           }
         }
         result.push(cur.trim());
-        return result;
+        return { cols: result, unterminatedQuotes: inQuotes };
       };
 
       const sanitizeTextCell = (val: string): string => {
@@ -371,69 +627,216 @@ systemRouter.post(
         return trimmed;
       };
 
-      const lines = csvText
-        .replace(/^\uFEFF/, '')
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      if (lines.length < 2) {
-        res.status(400).json({ error: 'CSV must include header row and at least one patient row.' });
+      const rawLines = csvText.replace(/^\uFEFF/, '').split(/\r?\n/);
+      const nonEmptyLines: Array<{ rowNumber: number; text: string }> = [];
+      for (let i = 0; i < rawLines.length; i++) {
+        const trimmed = rawLines[i].trim();
+        if (trimmed) {
+          nonEmptyLines.push({ rowNumber: i + 1, text: trimmed });
+        }
+      }
+
+      if (nonEmptyLines.length < 2) {
+        res.status(400).json({ error: 'يجب أن يحتوي ملف CSV على سطر العناوين وصف مريض واحد على الأقل.' });
+        return;
+      }
+      if (nonEmptyLines.length - 1 > 500) {
+        res.status(400).json({ error: 'الحد الأقصى للاستيراد في الدفعة الواحدة هو 500 صف.' });
         return;
       }
 
-      const headers = parseCsvRow(lines[0]).map((h) => h.toLowerCase());
+      const headerParse = parseCsvRow(nonEmptyLines[0].text);
+      if (headerParse.unterminatedQuotes) {
+        res.status(400).json({ error: 'سطر عناوين CSV يحتوي على علامات اقتباس غير مكتملة.' });
+        return;
+      }
+      const headers = headerParse.cols.map((h) => h.trim().toLowerCase());
       const idx = (names: string[]) => headers.findIndex((h) => names.includes(h));
-      const iNameAr = idx(['fullnamear', 'full_name_ar', 'name_ar', 'name', 'الاسم']);
-      const iNameEn = idx(['fullname', 'full_name', 'name_en']);
+      const iNameAr = idx(['full_name_ar', 'fullnamear', 'name_ar', 'name', 'الاسم']);
+      const iNameEn = idx(['full_name', 'fullname', 'name_en']);
       const iPhone = idx(['phone', 'mobile', 'tel', 'الهاتف']);
       const iGender = idx(['gender', 'sex', 'الجنس']);
-      const iDob = idx(['dateofbirth', 'date_of_birth', 'dob', 'تاريخ_الميلاد']);
-      const iBlood = idx(['bloodtype', 'blood_type', 'فصيلة_الدم']);
+      const iDob = idx(['date_of_birth', 'dob', 'dateofbirth', 'تاريخ_الميلاد']);
+      const iBlood = idx(['blood_type', 'bloodtype', 'فصيلة_الدم']);
       const iAddress = idx(['address', 'العنوان']);
 
       if (iNameAr < 0 || iPhone < 0) {
         res.status(400).json({
-          error: 'CSV must contain name/full_name_ar and phone columns.',
+          error: 'يجب أن يتضمن ملف CSV عمودي الاسم (full_name_ar أو name) والهاتف (phone).',
         });
         return;
       }
 
-      const imported = await withTx(async (tx) => {
+      const endpoint = '/api/v1/patients/import-csv';
+      const requestHash = crypto
+        .createHash('sha256')
+        .update(`${endpoint}:${csvText.replace(/^\uFEFF/, '')}`)
+        .digest('hex');
+
+      const outcome = await withTx(async (tx) => {
+        if (optionalKey) {
+          const [existingIdem] = await tx
+            .select()
+            .from(idempotencyKeys)
+            .where(and(eq(idempotencyKeys.clinicId, clinicId), eq(idempotencyKeys.key, optionalKey)))
+            .limit(1);
+          if (existingIdem) {
+            if (
+              existingIdem.endpoint !== endpoint ||
+              (existingIdem.requestHash !== null && existingIdem.requestHash !== requestHash)
+            ) {
+              throw new Error('IDEMPOTENCY_CONFLICT:مفتاح منع التكرار مستخدم مسبقاً لطلب استيراد مختلف.');
+            }
+            return {
+              statusCode: existingIdem.statusCode,
+              responseBody: existingIdem.responseBody,
+            };
+          }
+        }
+
         const [branch] = await tx.select().from(branches).where(eq(branches.clinicId, clinicId)).limit(1);
-        const countRes = await tx
-          .select({ count: sql<number>`count(*)` })
+        const existingRows = await tx
+          .select({
+            fileNumber: patients.fileNumber,
+            phone: patients.phone,
+            archivedAt: patients.archivedAt,
+          })
           .from(patients)
           .where(eq(patients.clinicId, clinicId));
-        let nextNum = 1001 + Number(countRes[0]?.count || 0);
-        let added = 0;
 
-        for (let r = 1; r < lines.length && r <= 500; r++) {
-          const cols = parseCsvRow(lines[r]);
-          const nameAr = sanitizeTextCell(cols[iNameAr] || '');
-          const phone = (cols[iPhone] || '').trim().replace(/^=+|^@+/, '');
-          if (!nameAr || !phone) continue;
+        const usedFileNumbers = new Set<string>();
+        const existingPhones = new Set<string>();
+        let maxNum = 1000;
+        for (const existing of existingRows) {
+          usedFileNumbers.add(existing.fileNumber);
+          const m = /^PT-(\d+)$/i.exec(existing.fileNumber.trim());
+          if (m) {
+            const n = Number(m[1]);
+            if (Number.isFinite(n) && n > maxNum) maxNum = n;
+          }
+          if (!existing.archivedAt) {
+            const norm = normalizePhoneForCompare(existing.phone);
+            if (norm) existingPhones.add(norm);
+          }
+        }
 
+        let nextNum = Math.max(1001, maxNum + 1);
+        const seenPhonesInFile = new Set<string>();
+        const rejectedRows: CsvRejectedRow[] = [];
+        const importedPatients: Array<{ id: string; fileNumber: string; fullNameAr: string; phone: string }> = [];
+
+        for (let i = 1; i < nonEmptyLines.length; i++) {
+          const { rowNumber, text } = nonEmptyLines[i];
+          const parsed = parseCsvRow(text);
+          const rowReasons: string[] = [];
+
+          if (parsed.unterminatedQuotes) {
+            rowReasons.push('تنسيق علامات الاقتباس (") غير مكتمل');
+            rejectedRows.push({ rowNumber, reasons: rowReasons, reasonText: rowReasons.join('؛ ') });
+            continue;
+          }
+
+          if (parsed.cols.length !== headers.length) {
+            rowReasons.push(
+              `عدد الأعمدة غير صحيح (المتوقع ${headers.length} والموجود ${parsed.cols.length})`,
+            );
+            rejectedRows.push({ rowNumber, reasons: rowReasons, reasonText: rowReasons.join('؛ ') });
+            continue;
+          }
+
+          const cols = parsed.cols;
+          const rawNameAr = (cols[iNameAr] ?? '').trim();
+          const rawNameEn = iNameEn >= 0 ? (cols[iNameEn] ?? '').trim() : '';
+          const rawPhone = (cols[iPhone] ?? '').trim();
+          const rawGender = iGender >= 0 ? (cols[iGender] ?? '').trim() : '';
+          const rawDob = iDob >= 0 ? (cols[iDob] ?? '').trim() : '';
+          const rawBlood = iBlood >= 0 ? (cols[iBlood] ?? '').trim() : '';
+          const rawAddress = iAddress >= 0 ? (cols[iAddress] ?? '').trim() : '';
+
+          if (!rawNameAr) {
+            rowReasons.push('الاسم الكامل مطلوب');
+          } else if (!isWithinLength(rawNameAr, TEXT_LIMITS.shortName)) {
+            rowReasons.push('الاسم الكامل يتجاوز الحد الأقصى (120 حرفاً)');
+          }
+
+          if (rawNameEn && !isWithinLength(rawNameEn, TEXT_LIMITS.shortName)) {
+            rowReasons.push('الاسم الإنجليزي يتجاوز الحد الأقصى (120 حرفاً)');
+          }
+
+          if (rawAddress && !isWithinLength(rawAddress, TEXT_LIMITS.address)) {
+            rowReasons.push('العنوان يتجاوز الحد الأقصى (250 حرفاً)');
+          }
+
+          let normPhone = '';
+          if (!rawPhone) {
+            rowReasons.push('رقم الهاتف مطلوب');
+          } else if (/^[=@\t\r]/.test(rawPhone) || !isValidPhone(rawPhone)) {
+            rowReasons.push(`رقم الهاتف غير صالح (${rawPhone})`);
+          } else {
+            normPhone = normalizePhoneForCompare(rawPhone);
+            if (existingPhones.has(normPhone)) {
+              rowReasons.push(`رقم الهاتف مكرر وموجود مسبقاً في العيادة (${rawPhone})`);
+            } else if (seenPhonesInFile.has(normPhone)) {
+              rowReasons.push(`رقم الهاتف مكرر داخل ملف CSV (${rawPhone})`);
+            }
+          }
+
+          const genderCheck = validatePatientGender(rawGender);
+          if (!genderCheck.valid) {
+            rowReasons.push(`قيمة الجنس غير مدعومة (${rawGender})؛ المسموح: male/female`);
+          }
+
+          const dobCheck = validatePastOrTodayDob(rawDob);
+          if (!dobCheck.valid) {
+            rowReasons.push(dobCheck.reason || `تاريخ الميلاد غير صالح (${rawDob})`);
+          }
+
+          const bloodCheck = validateBloodType(rawBlood);
+          if (!bloodCheck.valid) {
+            rowReasons.push(`فصيلة الدم غير صالحة (${rawBlood})؛ المسموح: O±, A±, B±, AB± فقط`);
+          }
+
+          if (rowReasons.length > 0) {
+            rejectedRows.push({
+              rowNumber,
+              reasons: rowReasons,
+              reasonText: rowReasons.join('؛ '),
+            });
+            continue;
+          }
+
+          // Mark phone as used within this file and clinic so subsequent rows in same batch deduplicate too
+          seenPhonesInFile.add(normPhone);
+          existingPhones.add(normPhone);
+
+          while (usedFileNumbers.has(`PT-${nextNum}`)) nextNum++;
           const fileNumber = `PT-${nextNum++}`;
+          usedFileNumbers.add(fileNumber);
+
+          const safeNameAr = sanitizeTextCell(rawNameAr);
+          const safeNameEn = sanitizeTextCell(rawNameEn || rawNameAr);
+
           const [p] = await tx
             .insert(patients)
             .values({
               clinicId,
               branchId: req.clinicUser!.branchId || branch?.id || null,
               fileNumber,
-              fullName: sanitizeTextCell((iNameEn >= 0 && cols[iNameEn]) || nameAr),
-              fullNameAr: nameAr,
-              phone,
-              gender: (iGender >= 0 && cols[iGender]) || 'male',
-              dateOfBirth: (iDob >= 0 && cols[iDob]) || null,
-              bloodType: (iBlood >= 0 && cols[iBlood]) || null,
-              address: iAddress >= 0 && cols[iAddress] ? sanitizeTextCell(cols[iAddress]) : null,
+              fullName: safeNameEn,
+              fullNameAr: safeNameAr,
+              phone: rawPhone,
+              gender: genderCheck.normalized,
+              dateOfBirth: dobCheck.normalized,
+              bloodType: bloodCheck.normalized,
+              address: rawAddress ? sanitizeTextCell(rawAddress) : null,
+              isSample: false,
             })
             .returning();
 
           await tx.insert(medicalHistories).values({
             clinicId,
             patientId: p.id,
-            bloodType: (iBlood >= 0 && cols[iBlood]) || null,
+            bloodType: bloodCheck.normalized,
             updatedBy: req.clinicUser!.id,
           });
 
@@ -444,7 +847,12 @@ systemRouter.post(
             dentitionType: 'permanent',
           });
 
-          added++;
+          importedPatients.push({
+            id: p.id,
+            fileNumber: p.fileNumber,
+            fullNameAr: p.fullNameAr,
+            phone: p.phone,
+          });
         }
 
         await appendAuditLog(tx, {
@@ -454,16 +862,44 @@ systemRouter.post(
           action: 'PATIENTS_CSV_IMPORTED',
           entityType: 'patient',
           entityId: clinicId,
-          afterState: { importedCount: added },
+          afterState: {
+            importedCount: importedPatients.length,
+            rejectedCount: rejectedRows.length,
+          },
         });
 
-        return added;
+        const statusCode = importedPatients.length > 0 ? 201 : 200;
+        const responseBody = {
+          imported: importedPatients.length,
+          rejected: rejectedRows.length,
+          totalRows: nonEmptyLines.length - 1,
+          rejectedRows,
+          importedPatients,
+        };
+
+        if (optionalKey) {
+          await tx.insert(idempotencyKeys).values({
+            clinicId,
+            key: optionalKey,
+            endpoint,
+            requestHash,
+            statusCode,
+            responseBody,
+          });
+        }
+
+        return { statusCode, responseBody };
       });
 
-      res.status(201).json({ imported });
+      res.status(outcome.statusCode).json(outcome.responseBody);
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('IDEMPOTENCY_CONFLICT:')) {
+        res.status(409).json({ error: error.message.replace('IDEMPOTENCY_CONFLICT:', '') });
+        return;
+      }
       console.error('CSV import failed:', error);
-      res.status(500).json({ error: 'Failed to import CSV patients.' });
+      res.status(500).json({ error: 'تعذر استيراد بيانات المرضى من ملف CSV.' });
     }
   },
 );
+
