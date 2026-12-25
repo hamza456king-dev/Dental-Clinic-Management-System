@@ -203,7 +203,10 @@ export interface SystemInfo {
   journalMode: string;
   integrityOk: boolean;
   tableCount: number;
+  persistenceBackend?: string;
   patientCount: number;
+  appointmentCount?: number;
+  invoiceCount?: number;
   auditLogCount: number;
   backupCount: number;
   lastBackupAt: string | null;

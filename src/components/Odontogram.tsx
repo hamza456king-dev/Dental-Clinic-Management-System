@@ -1,21 +1,40 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Check, CheckCircle2, Clock } from 'lucide-react';
 import type {
   Lang,
   ProcedureExecution,
   ProcedureTemplate,
   ToothFinding,
+  ToothHistoryEvent,
   TreatmentPlanItem,
 } from '../types/clinic.ts';
 import { formatMoney, t } from '../i18n/translations.ts';
+import { formatStatusLabel } from '../i18n/statusLabels.ts';
+import {
+  computeToothMetrics,
+  DENTAL_CONDITION_MAP,
+  DENTAL_CONDITIONS,
+  DENTAL_SURFACES,
+  getDefaultDentitionForDob,
+  PERMANENT_LOWER,
+  PERMANENT_UPPER,
+  PRIMARY_LOWER,
+  PRIMARY_UPPER,
+} from '../lib/dentalConditions.ts';
 
 interface OdontogramProps {
   lang: Lang;
   patientId?: string;
+  patientDob?: string | null;
   findings: ToothFinding[];
   plannedItems?: TreatmentPlanItem[];
   executions?: ProcedureExecution[];
+  historyEvents?: ToothHistoryEvent[];
   templates?: ProcedureTemplate[];
+  selectedTooth?: string;
+  onSelectTooth?: (toothNumber: string) => void;
+  defaultDentition?: 'permanent' | 'primary';
+  onDentitionChange?: (dentition: 'permanent' | 'primary') => void;
   onSaveTooth: (payload: {
     toothNumber: string;
     condition: string;
@@ -25,53 +44,56 @@ interface OdontogramProps {
   }) => Promise<void>;
 }
 
-const PERMANENT_UPPER = ['18', '17', '16', '15', '14', '13', '12', '11', '21', '22', '23', '24', '25', '26', '27', '28'];
-const PERMANENT_LOWER = ['48', '47', '46', '45', '44', '43', '42', '41', '31', '32', '33', '34', '35', '36', '37', '38'];
-const PRIMARY_UPPER = ['55', '54', '53', '52', '51', '61', '62', '63', '64', '65'];
-const PRIMARY_LOWER = ['85', '84', '83', '82', '81', '71', '72', '73', '74', '75'];
-
-const CONDITIONS = [
-  { code: 'healthy', ar: 'سليم', en: 'Healthy', fill: 'bg-white border-[#DCEAF3] text-[#142D4E]' },
-  { code: 'caries', ar: 'نخر', en: 'Caries', fill: 'bg-red-50 border-red-300 text-red-800' },
-  { code: 'filled', ar: 'حشوة', en: 'Filled', fill: 'bg-[#EBF6FD] border-[#1686D9]/50 text-[#142D4E]' },
-  { code: 'crown', ar: 'تاج', en: 'Crown', fill: 'bg-amber-50 border-amber-300 text-amber-800' },
-  { code: 'root_canal', ar: 'معالجة لبية', en: 'Root Canal', fill: 'bg-purple-50 border-purple-300 text-purple-800' },
-  { code: 'implant', ar: 'زرعة', en: 'Implant', fill: 'bg-cyan-50 border-[#35B6D2] text-[#142D4E]' },
-  { code: 'missing', ar: 'مفقود', en: 'Missing', fill: 'bg-slate-200 border-slate-300 text-slate-600' },
-  { code: 'fracture', ar: 'كسر', en: 'Fracture', fill: 'bg-orange-50 border-orange-300 text-orange-800' },
-];
-
-const SURFACES = ['M', 'O', 'D', 'B', 'L'];
-
 export function Odontogram({
   lang,
   patientId,
+  patientDob,
   findings,
   plannedItems = [],
   executions = [],
+  historyEvents = [],
   templates = [],
+  selectedTooth: controlledTooth,
+  onSelectTooth,
+  defaultDentition,
+  onDentitionChange,
   onSaveTooth,
 }: OdontogramProps) {
-  const [dentition, setDentition] = useState<'permanent' | 'primary'>('permanent');
-  const [selectedTooth, setSelectedTooth] = useState<string>('16');
-  const existing = findings.find((f) => f.toothNumber === selectedTooth);
+  const resolvedDefaultDentition = defaultDentition ?? getDefaultDentitionForDob(patientDob);
+  const [dentition, setDentition] = useState<'permanent' | 'primary'>(resolvedDefaultDentition);
+  const defaultToothForDentition = (d: 'permanent' | 'primary') => (d === 'primary' ? '55' : '16');
 
+  const [internalSelectedTooth, setInternalSelectedTooth] = useState<string>(
+    controlledTooth || defaultToothForDentition(resolvedDefaultDentition),
+  );
+  const selectedTooth = controlledTooth ?? internalSelectedTooth;
+
+  const existing = findings.find((f) => f.toothNumber === selectedTooth);
   const [condition, setCondition] = useState<string>(existing?.condition ?? 'healthy');
   const [surfaces, setSurfaces] = useState<string[]>(existing?.surfaces ?? []);
   const [notes, setNotes] = useState<string>(existing?.notes ?? '');
   const [saving, setSaving] = useState(false);
 
-  // Reset transient tooth selection and editor strictly whenever switching patients
+  const toothMetrics = useMemo(
+    () => computeToothMetrics(executions, plannedItems, historyEvents),
+    [executions, plannedItems, historyEvents],
+  );
+
+  // Reset transient tooth selection and dentition when switching patients
   useEffect(() => {
-    setDentition('permanent');
-    setSelectedTooth('16');
-    const f = findings.find((x) => x.toothNumber === '16');
+    const nextDent = defaultDentition ?? getDefaultDentitionForDob(patientDob);
+    setDentition(nextDent);
+    const nextTooth = controlledTooth || defaultToothForDentition(nextDent);
+    if (!controlledTooth) {
+      setInternalSelectedTooth(nextTooth);
+    }
+    const f = findings.find((x) => x.toothNumber === nextTooth);
     setCondition(f?.condition ?? 'healthy');
     setSurfaces(f?.surfaces ?? []);
     setNotes(f?.notes ?? '');
-  }, [patientId]);
+  }, [patientId, patientDob]);
 
-  // Keep selected tooth editor aligned when findings reload (e.g. after execution approval)
+  // Keep selected tooth editor aligned when findings or selection change
   useEffect(() => {
     const f = findings.find((x) => x.toothNumber === selectedTooth);
     setCondition(f?.condition ?? 'healthy');
@@ -80,11 +102,21 @@ export function Odontogram({
   }, [findings, selectedTooth]);
 
   const selectTooth = (toothNum: string) => {
-    setSelectedTooth(toothNum);
+    if (onSelectTooth) {
+      onSelectTooth(toothNum);
+    } else {
+      setInternalSelectedTooth(toothNum);
+    }
     const f = findings.find((x) => x.toothNumber === toothNum);
     setCondition(f?.condition ?? 'healthy');
     setSurfaces(f?.surfaces ?? []);
     setNotes(f?.notes ?? '');
+  };
+
+  const handleDentitionToggle = (next: 'permanent' | 'primary') => {
+    setDentition(next);
+    onDentitionChange?.(next);
+    selectTooth(defaultToothForDentition(next));
   };
 
   const toggleSurface = (s: string) => {
@@ -116,8 +148,9 @@ export function Odontogram({
 
   const selectedPlans = plannedItems.filter((p) => p.toothNumber === selectedTooth);
   const selectedExecs = executions.filter((e) => e.toothNumber === selectedTooth && e.status !== 'reversed');
+  const selectedMetric = toothMetrics.get(selectedTooth);
 
-  const renderArchRow = (teeth: string[]) => (
+  const renderArchRow = (teeth: readonly string[]) => (
     <div dir="ltr" className="overflow-x-auto pb-2 -mx-1 px-1">
       <div
         className={`grid gap-1.5 ${
@@ -126,7 +159,8 @@ export function Odontogram({
       >
         {teeth.map((num) => {
           const f = findings.find((x) => x.toothNumber === num);
-          const condObj = CONDITIONS.find((c) => c.code === (f?.condition ?? 'healthy')) ?? CONDITIONS[0];
+          const condObj = DENTAL_CONDITION_MAP.get(f?.condition ?? 'healthy') ?? DENTAL_CONDITIONS[0];
+          const metric = toothMetrics.get(num);
           const plannedCount = plannedItems.filter((p) => p.toothNumber === num && p.status === 'planned').length;
           const completedCount = executions.filter(
             (e) => e.toothNumber === num && (e.status === 'approved' || e.status === 'invoiced'),
@@ -137,7 +171,7 @@ export function Odontogram({
               key={num}
               type="button"
               onClick={() => selectTooth(num)}
-              className={`relative flex min-w-[44px] min-h-[58px] flex-col items-center justify-between rounded-lg border p-1.5 transition-all ${condObj.fill} ${
+              className={`relative flex min-w-[44px] min-h-[62px] flex-col items-center justify-between rounded-lg border p-1.5 transition-all ${condObj.fill} ${
                 isSelected
                   ? 'ring-2 ring-[#1686D9] border-[#1686D9]'
                   : plannedCount > 0 && completedCount === 0
@@ -147,26 +181,30 @@ export function Odontogram({
             >
               <div className="w-full flex items-center justify-between gap-0.5">
                 <span className="font-mono text-[11px] font-semibold tabular-nums">{num}</span>
-              <span className="flex items-center gap-0.5">
-                {plannedCount > 0 && (
-                  <Clock
-                    className="h-2.5 w-2.5 text-[#35B6D2]"
-                    aria-label={t(lang, 'toothStatusPlanned')}
-                  />
-                )}
-                {completedCount > 0 && (
-                  <CheckCircle2
-                    className="h-2.5 w-2.5 text-[#16A34A]"
-                    aria-label={t(lang, 'toothStatusCompleted')}
-                  />
-                )}
-              </span>
-            </div>
-            <svg viewBox="0 0 24 24" className="h-5 w-5 my-0.5 opacity-80" fill="none" stroke="currentColor" strokeWidth="1.6">
-              <path d="M7 5c1.5-1.5 3.5-1 5 0 1.5-1 3.5-1.5 5 0 1.8 1.8 1.5 5 .5 8-.6 1.8-1 4.5-1.8 6-.5.9-1.5.5-2-1.5-.4-1.5-1-2.5-1.7-2.5s-1.3 1-1.7 2.5c-.5 2-1.5 2.4-2 1.5-.8-1.5-1.2-4.2-1.8-6-1-3-1.3-6.2.5-8z" />
-            </svg>
+                <span className="flex items-center gap-0.5">
+                  {plannedCount > 0 && (
+                    <Clock
+                      className="h-2.5 w-2.5 text-[#35B6D2]"
+                      aria-label={t(lang, 'toothStatusPlanned')}
+                    />
+                  )}
+                  {completedCount > 0 && (
+                    <CheckCircle2
+                      className="h-2.5 w-2.5 text-[#16A34A]"
+                      aria-label={t(lang, 'toothStatusCompleted')}
+                    />
+                  )}
+                </span>
+              </div>
+              <svg viewBox="0 0 24 24" className="h-5 w-5 my-0.5 opacity-80" fill="none" stroke="currentColor" strokeWidth="1.6">
+                <path d="M7 5c1.5-1.5 3.5-1 5 0 1.5-1 3.5-1.5 5 0 1.8 1.8 1.5 5 .5 8-.6 1.8-1 4.5-1.8 6-.5.9-1.5.5-2-1.5-.4-1.5-1-2.5-1.7-2.5s-1.3 1-1.7 2.5c-.5 2-1.5 2.4-2 1.5-.8-1.5-1.2-4.2-1.8-6-1-3-1.3-6.2.5-8z" />
+              </svg>
               <span className="text-[10px] truncate max-w-full">
-                {f && f.condition !== 'healthy' ? (lang === 'ar' ? condObj.ar : condObj.en) : '—'}
+                {f && f.condition !== 'healthy'
+                  ? (lang === 'ar' ? condObj.ar : condObj.en)
+                  : metric && metric.count > 0
+                    ? `${metric.count} ${lang === 'ar' ? 'إجراء' : 'proc.'}`
+                    : '—'}
               </span>
             </button>
           );
@@ -196,10 +234,7 @@ export function Odontogram({
         <div className="flex max-w-full overflow-x-auto items-center gap-1 p-1 bg-[#F1F8FC] border border-[#DCEAF3] rounded-lg">
           <button
             type="button"
-            onClick={() => {
-              setDentition('permanent');
-              selectTooth('16');
-            }}
+            onClick={() => handleDentitionToggle('permanent')}
             className={`min-h-[44px] sm:min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
               dentition === 'permanent' ? 'bg-white text-[#142D4E] shadow-xs border border-[#DCEAF3]' : 'text-[#52677D]'
             }`}
@@ -208,10 +243,7 @@ export function Odontogram({
           </button>
           <button
             type="button"
-            onClick={() => {
-              setDentition('primary');
-              selectTooth('55');
-            }}
+            onClick={() => handleDentitionToggle('primary')}
             className={`min-h-[44px] sm:min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
               dentition === 'primary' ? 'bg-white text-[#142D4E] shadow-xs border border-[#DCEAF3]' : 'text-[#52677D]'
             }`}
@@ -219,6 +251,16 @@ export function Odontogram({
             {t(lang, 'primaryTeeth')}
           </button>
         </div>
+      </div>
+
+      {/* Unified Condition Legend */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#DCEAF3] bg-white px-3 py-2 text-[11px]">
+        {DENTAL_CONDITIONS.map((c) => (
+          <div key={c.code} className="inline-flex items-center gap-1.5 text-[#52677D]">
+            <span className="h-2.5 w-2.5 rounded-full border border-black/15" style={{ backgroundColor: c.hex }} />
+            <span>{lang === 'ar' ? c.ar : c.en}</span>
+          </div>
+        ))}
       </div>
 
       {/* Upper & Lower Dental Arches */}
@@ -245,6 +287,9 @@ export function Odontogram({
               {lang === 'ar' ? 'السن المحدد:' : 'Selected Tooth:'}
             </span>
             <span className="font-mono text-sm font-bold text-[#1686D9]">#{selectedTooth}</span>
+            <span className="rounded-md bg-[#F1F8FC] px-2 py-0.5 font-mono text-[11px] text-[#52677D] tabular-nums">
+              {selectedMetric?.count ?? 0} {lang === 'ar' ? 'إجراء' : 'proc.'}
+            </span>
           </div>
           <button
             type="button"
@@ -267,7 +312,7 @@ export function Odontogram({
               onChange={(e) => setCondition(e.target.value)}
               className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-sm text-[#142D4E]"
             >
-              {CONDITIONS.map((c) => (
+              {DENTAL_CONDITIONS.map((c) => (
                 <option key={c.code} value={c.code}>
                   {lang === 'ar' ? c.ar : c.en}
                 </option>
@@ -280,7 +325,7 @@ export function Odontogram({
               {lang === 'ar' ? 'الأسطح السنية' : 'Surfaces'}
             </label>
             <div className="flex flex-wrap items-center gap-1.5">
-              {SURFACES.map((s) => (
+              {DENTAL_SURFACES.map((s) => (
                 <button
                   key={s}
                   type="button"
@@ -327,7 +372,7 @@ export function Odontogram({
                     <div key={p.id} className="flex items-center justify-between rounded bg-[#F1F8FC] px-2.5 py-1.5">
                       <span className="font-medium text-[#142D4E]">{getTemplateName(p.templateId)}</span>
                       <span className="font-mono tabular-nums text-[#52677D]">
-                        {formatMoney(p.estimatedUnitPrice, p.currencyCode)} · {p.status}
+                        {formatMoney(p.estimatedUnitPrice, p.currencyCode)} · {formatStatusLabel(p.status, lang)}
                       </span>
                     </div>
                   ))}
@@ -347,7 +392,7 @@ export function Odontogram({
                     <div key={e.id} className="flex items-center justify-between rounded bg-[#F1F8FC] px-2.5 py-1.5">
                       <span className="font-medium text-[#142D4E]">{getTemplateName(e.templateId)}</span>
                       <span className="font-mono tabular-nums text-[#16A34A]">
-                        {formatMoney(e.agreedPrice, e.currencyCode)} · {e.status}
+                        {formatMoney(e.agreedPrice, e.currencyCode)} · {formatStatusLabel(e.status, lang)}
                       </span>
                     </div>
                   ))}

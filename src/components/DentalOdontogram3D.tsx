@@ -27,10 +27,22 @@ import type {
 import { Odontogram } from './Odontogram.tsx';
 import { apiJson } from '../lib/api.ts';
 import { formatDecimalString } from '../lib/decimal.ts';
+import {
+  computeToothMetrics,
+  DENTAL_CONDITIONS as CONDITIONS,
+  DENTAL_CONDITION_COLOR_MAP as CONDITION_COLOR_MAP,
+  FDI_TO_UNIVERSAL,
+  getDefaultDentitionForDob,
+  PERMANENT_LOWER as LOWER_PERM,
+  PERMANENT_UPPER as UPPER_PERM,
+  PRIMARY_LOWER as LOWER_PRIM,
+  PRIMARY_UPPER as UPPER_PRIM,
+} from '../lib/dentalConditions.ts';
 
 interface DentalOdontogram3DProps {
   lang: Lang;
   patientId: string;
+  patientDob?: string | null;
   findings: ToothFinding[];
   historyEvents: ToothHistoryEvent[];
   plannedItems?: TreatmentPlanItem[];
@@ -50,38 +62,7 @@ interface DentalOdontogram3DProps {
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
-const UPPER_PERM = ['18', '17', '16', '15', '14', '13', '12', '11', '21', '22', '23', '24', '25', '26', '27', '28'];
-const LOWER_PERM = ['48', '47', '46', '45', '44', '43', '42', '41', '31', '32', '33', '34', '35', '36', '37', '38'];
-const UPPER_PRIM = ['55', '54', '53', '52', '51', '61', '62', '63', '64', '65'];
-const LOWER_PRIM = ['85', '84', '83', '82', '81', '71', '72', '73', '74', '75'];
 
-const FDI_TO_UNIVERSAL: Record<string, string> = {
-  '18': '1', '17': '2', '16': '3', '15': '4', '14': '5', '13': '6', '12': '7', '11': '8',
-  '21': '9', '22': '10', '23': '11', '24': '12', '25': '13', '26': '14', '27': '15', '28': '16',
-  '38': '17', '37': '18', '36': '19', '35': '20', '34': '21', '33': '22', '32': '23', '31': '24',
-  '41': '25', '42': '26', '43': '27', '44': '28', '45': '29', '46': '30', '47': '31', '48': '32',
-  '55': 'A', '54': 'B', '53': 'C', '52': 'D', '51': 'E',
-  '61': 'F', '62': 'G', '63': 'H', '64': 'I', '65': 'J',
-  '75': 'K', '74': 'L', '73': 'M', '72': 'N', '71': 'O',
-  '81': 'P', '82': 'Q', '83': 'R', '84': 'S', '85': 'T',
-};
-
-const CONDITIONS = [
-  { code: 'healthy', ar: 'سليم', en: 'Healthy', hex: '#F4F1EA' },
-  { code: 'caries', ar: 'نخر', en: 'Caries', hex: '#D93B4A' },
-  { code: 'filled', ar: 'حشوة', en: 'Filling', hex: '#2B8BE0' },
-  { code: 'crown', ar: 'تاج', en: 'Crown', hex: '#E0A82E' },
-  { code: 'bridge', ar: 'جسر', en: 'Bridge', hex: '#C98C1A' },
-  { code: 'implant', ar: 'زرعة', en: 'Implant', hex: '#1CA3BA' },
-  { code: 'root_canal', ar: 'علاج عصب', en: 'Root Canal', hex: '#8B5CF6' },
-  { code: 'veneer', ar: 'قشرة خزفية', en: 'Veneer', hex: '#7DD3FC' },
-  { code: 'ortho', ar: 'تقويم', en: 'Ortho', hex: '#64748B' },
-  { code: 'fracture', ar: 'كسر', en: 'Fracture', hex: '#EA580C' },
-  { code: 'extraction', ar: 'قلع', en: 'Extraction', hex: '#94A3B8' },
-  { code: 'missing', ar: 'مفقود', en: 'Missing', hex: '#CBD5E1' },
-];
-
-const CONDITION_COLOR_MAP = new Map(CONDITIONS.map((c) => [c.code, c.hex]));
 
 type CameraPreset = 'front' | 'upper' | 'lower' | 'right' | 'left' | 'occlusal';
 
@@ -281,6 +262,7 @@ function createGingivaArch(isUpper: boolean, isPrimary: boolean): THREE.Mesh {
 export function DentalOdontogram3D({
   lang,
   patientId,
+  patientDob,
   findings,
   historyEvents,
   plannedItems = [],
@@ -297,7 +279,8 @@ export function DentalOdontogram3D({
   const [viewMode, setViewMode] = useState<'3d' | '2d'>(defaultMode);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [scheme, setScheme] = useState<'FDI' | 'Universal'>(defaultScheme);
-  const [dentition, setDentition] = useState<'adult' | 'pediatric' | 'mixed'>('adult');
+  const defaultDentition3d = getDefaultDentitionForDob(patientDob) === 'primary' ? 'pediatric' : 'adult';
+  const [dentition, setDentition] = useState<'adult' | 'pediatric' | 'mixed'>(defaultDentition3d);
   const [showRoots, setShowRoots] = useState(true);
   const [showGingiva, setShowGingiva] = useState(true);
   const [showBadges, setShowBadges] = useState(true);
@@ -307,8 +290,15 @@ export function DentalOdontogram3D({
 
   // Selection & Multi-select
   const [multiSelect, setMultiSelect] = useState(false);
-  const [selectedTeeth, setSelectedTeeth] = useState<string[]>(['16']);
-  const primarySelected = selectedTeeth[0] || '16';
+  const initialTooth = defaultDentition3d === 'pediatric' ? '55' : '16';
+  const [selectedTeeth, setSelectedTeeth] = useState<string[]>([initialTooth]);
+  const primarySelected = selectedTeeth[0] || initialTooth;
+
+  useEffect(() => {
+    const nextDent = getDefaultDentitionForDob(patientDob) === 'primary' ? 'pediatric' : 'adult';
+    setDentition(nextDent);
+    setSelectedTeeth([nextDent === 'pediatric' ? '55' : '16']);
+  }, [patientId, patientDob]);
 
   // Form state for Add Procedure / Update Tooth
   const [condition, setCondition] = useState('caries');
@@ -391,34 +381,25 @@ export function DentalOdontogram3D({
     return map;
   }, [findings, historyEvents, sortedDates, timelineIdx, compareBefore, filterMode]);
 
-  // Load selected tooth details into editor
+  // Load selected tooth details into editor (reset to healthy when tooth has no finding)
   useEffect(() => {
     const existing = effectiveFindingsMap.get(primarySelected);
     if (existing) {
       setCondition(existing.condition);
       setSurfaces(existing.surfaces || []);
       setNotes(existing.notes || '');
+    } else {
+      setCondition('healthy');
+      setSurfaces([]);
+      setNotes('');
     }
-  }, [primarySelected]);
+  }, [primarySelected, effectiveFindingsMap]);
 
-  // Counts & cost per tooth for floating value badges
-  const toothMetrics = useMemo(() => {
-    const map = new Map<string, { count: number; latestCost?: string }>();
-    for (const ex of executions) {
-      if (!ex.toothNumber) continue;
-      const cur = map.get(ex.toothNumber) || { count: 0 };
-      cur.count += 1;
-      if (!cur.latestCost) cur.latestCost = ex.reportingPrice || ex.agreedPrice;
-      map.set(ex.toothNumber, cur);
-    }
-    for (const ev of historyEvents) {
-      const cur = map.get(ev.toothNumber) || { count: 0 };
-      if (cur.count === 0) cur.count = 1;
-      if (!cur.latestCost && ev.costUsd) cur.latestCost = ev.costUsd;
-      map.set(ev.toothNumber, cur);
-    }
-    return map;
-  }, [executions, historyEvents]);
+  // Unified counts & cost per tooth shared with 2D chart
+  const toothMetrics = useMemo(
+    () => computeToothMetrics(executions, plannedItems, historyEvents),
+    [executions, plannedItems, historyEvents],
+  );
 
   function displayLabel(code: string): string {
     return scheme === 'Universal' ? FDI_TO_UNIVERSAL[code] || code : code;
@@ -883,10 +864,17 @@ export function DentalOdontogram3D({
         </div>
         <Odontogram
           lang={lang}
+          patientId={patientId}
+          patientDob={patientDob}
           findings={findings}
           plannedItems={plannedItems}
           executions={executions}
+          historyEvents={historyEvents}
           templates={templates}
+          selectedTooth={primarySelected}
+          onSelectTooth={(tooth) => setSelectedTeeth([tooth])}
+          defaultDentition={dentition === 'pediatric' ? 'primary' : 'permanent'}
+          onDentitionChange={(d) => setDentition(d === 'primary' ? 'pediatric' : 'adult')}
           onSaveTooth={onSaveSimpleTooth}
         />
       </div>

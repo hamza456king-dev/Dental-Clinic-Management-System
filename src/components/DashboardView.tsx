@@ -35,6 +35,7 @@ interface DashboardViewProps {
   canViewFinancials?: boolean;
   canViewInventory?: boolean;
   onNavigate: (tab: NavTab) => void;
+  onOpenCalendar?: () => void;
 }
 
 export function DashboardView({
@@ -50,6 +51,7 @@ export function DashboardView({
   canViewFinancials = true,
   canViewInventory = true,
   onNavigate,
+  onOpenCalendar,
 }: DashboardViewProps) {
   const todayStr = getLocalTodayDateStr();
   const todaysAppts = appointments.filter((a) => {
@@ -133,25 +135,23 @@ export function DashboardView({
           </div>
         </div>
 
-        {!canViewFinancials && (
-          <div className="rounded-xl border border-[#DCEAF3] bg-white p-5">
-            <div className="text-xs font-medium text-[#52677D]">
-              {lang === 'ar' ? 'المرضى المسجلون' : 'Registered Patients'}
-            </div>
-            <div className="mt-2 flex items-baseline justify-between">
-              <span className="text-2xl font-bold font-mono tabular-nums text-[#142D4E]">
-                {patients.length}
-              </span>
-              <button
-                type="button"
-                onClick={() => onNavigate('patients')}
-                className="text-xs text-[#1686D9] font-medium hover:underline"
-              >
-                {lang === 'ar' ? 'سجل المرضى' : 'Registry'}
-              </button>
-            </div>
+        <div className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+          <div className="text-xs font-medium text-[#52677D]">
+            {lang === 'ar' ? 'المرضى المسجلون' : 'Registered Patients'}
           </div>
-        )}
+          <div className="mt-2 flex items-baseline justify-between">
+            <span className="text-2xl font-bold font-mono tabular-nums text-[#142D4E]">
+              {patients.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate('patients')}
+              className="text-xs text-[#1686D9] font-medium hover:underline"
+            >
+              {lang === 'ar' ? 'سجل المرضى' : 'Registry'}
+            </button>
+          </div>
+        </div>
 
         {canViewFinancials && (
           <>
@@ -211,7 +211,7 @@ export function DashboardView({
               </div>
               <button
                 type="button"
-                onClick={() => onNavigate('appointments')}
+                onClick={() => (onOpenCalendar ? onOpenCalendar() : onNavigate('appointments'))}
                 className="inline-flex min-h-[44px] sm:min-h-0 items-center gap-1.5 text-xs font-medium text-[#1686D9] hover:text-[#0F6EB8] whitespace-nowrap shrink-0"
               >
                 <span>{lang === 'ar' ? 'فتح التقويم الكامل' : 'Open Calendar'}</span>

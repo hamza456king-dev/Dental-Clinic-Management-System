@@ -66,7 +66,10 @@ import {
   normalizePhoneForCompare,
   stripInternalUuids,
   TEXT_LIMITS,
+  validatePastOrTodayDob,
+  validatePatientGender,
 } from '../lib/validation.ts';
+import { getDefaultDentitionForDob } from '../lib/dentalConditions.ts';
 
 export const clinicalRouter = Router();
 clinicalRouter.use(requireAuth);
@@ -378,14 +381,26 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
       res.status(400).json({ error: 'INVALID_PHONE:رقم الهاتف غير صالح. استخدم أرقاماً ورمز + ومسافات فقط (6 إلى 16 خانة).' });
       return;
     }
+    const dobCheck = validatePastOrTodayDob(dateOfBirth);
+    if (!dobCheck.valid) {
+      res.status(400).json({ error: dobCheck.reason || 'تاريخ الميلاد غير صالح.' });
+      return;
+    }
+    const genderCheck = validatePatientGender(gender);
+    if (gender !== undefined && gender !== null && String(gender).trim() !== '' && !genderCheck.valid) {
+      res.status(400).json({ error: 'الجنس المحدد غير صالح (male / female).' });
+      return;
+    }
+    const normalizedDob = dobCheck.normalized;
+    const normalizedGender = genderCheck.normalized;
 
     const endpoint = '/api/v1/patients';
     const requestHash = hashClinicalRequest(endpoint, {
       fullName: fullName || null,
       fullNameAr: fullNameAr.trim(),
       phone: phone.trim(),
-      gender: gender || 'male',
-      dateOfBirth: dateOfBirth || null,
+      gender: normalizedGender,
+      dateOfBirth: normalizedDob,
       allowDuplicate: Boolean(allowDuplicate),
     });
 
@@ -453,8 +468,8 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
           fullName: (fullName || fullNameAr).trim(),
           fullNameAr: fullNameAr.trim(),
           phone: phone.trim(),
-          gender: gender || 'male',
-          dateOfBirth: dateOfBirth || null,
+          gender: normalizedGender,
+          dateOfBirth: normalizedDob,
           address: address?.trim() || null,
           primaryDentistId: primaryDentistId || null,
           isSample: false,
@@ -473,7 +488,7 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
           clinicId,
           patientId: patient.id,
           allergen: initialAllergy.trim(),
-          severity: 'severe',
+          severity: 'moderate',
         });
       }
 
@@ -481,7 +496,7 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
         clinicId,
         patientId: patient.id,
         scheme: 'FDI',
-        dentitionType: 'permanent',
+        dentitionType: getDefaultDentitionForDob(normalizedDob),
       });
 
       await recordAuditLog(tx, {
@@ -528,6 +543,140 @@ clinicalRouter.post('/patients', requirePermission('patients:write'), async (req
     }
     console.error('Create patient failed:', error);
     res.status(500).json({ error: 'تعذر إنشاء ملف المريض.' });
+  }
+});
+
+clinicalRouter.patch('/patients/:id', requirePermission('patients:write'), async (req: AuthRequest, res) => {
+  try {
+    const clinicId = req.clinicId!;
+    const patientId = String(req.params.id);
+    const {
+      fullName,
+      fullNameAr,
+      phone,
+      gender,
+      dateOfBirth,
+      address,
+      email,
+    } = req.body as Record<string, unknown> as {
+      fullName?: string;
+      fullNameAr?: string;
+      phone?: string;
+      gender?: string;
+      dateOfBirth?: string | null;
+      address?: string | null;
+      email?: string | null;
+    };
+
+    if (fullNameAr !== undefined && !String(fullNameAr).trim()) {
+      res.status(400).json({ error: 'الاسم الكامل بالعربية لا يمكن أن يكون فارغاً.' });
+      return;
+    }
+    if (fullNameAr !== undefined && !isWithinLength(String(fullNameAr), TEXT_LIMITS.shortName)) {
+      res.status(400).json({ error: 'الاسم يتجاوز الحد الأقصى المسموح به (120 حرفاً).' });
+      return;
+    }
+    if (fullName !== undefined && !isWithinLength(String(fullName), TEXT_LIMITS.shortName)) {
+      res.status(400).json({ error: 'الاسم يتجاوز الحد الأقصى المسموح به (120 حرفاً).' });
+      return;
+    }
+    if (phone !== undefined && !isValidPhone(String(phone))) {
+      res.status(400).json({ error: 'INVALID_PHONE:رقم الهاتف غير صالح. استخدم أرقاماً ورمز + ومسافات فقط (6 إلى 16 خانة).' });
+      return;
+    }
+    if (address !== undefined && address !== null && !isWithinLength(String(address), TEXT_LIMITS.address)) {
+      res.status(400).json({ error: 'العنوان يتجاوز الحد الأقصى المسموح به.' });
+      return;
+    }
+    if (email !== undefined && email !== null && String(email).trim() !== '') {
+      const trimmedEmail = String(email).trim();
+      if (!isWithinLength(trimmedEmail, TEXT_LIMITS.email) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+        res.status(400).json({ error: 'البريد الإلكتروني غير صالح.' });
+        return;
+      }
+    }
+
+    let normalizedDob: string | null | undefined;
+    if (dateOfBirth !== undefined) {
+      const dobCheck = validatePastOrTodayDob(dateOfBirth);
+      if (!dobCheck.valid) {
+        res.status(400).json({ error: dobCheck.reason || 'تاريخ الميلاد غير صالح.' });
+        return;
+      }
+      normalizedDob = dobCheck.normalized;
+    }
+
+    let normalizedGender: string | undefined;
+    if (gender !== undefined) {
+      const genderCheck = validatePatientGender(gender);
+      if (!genderCheck.valid) {
+        res.status(400).json({ error: 'الجنس المحدد غير صالح (male / female).' });
+        return;
+      }
+      normalizedGender = genderCheck.normalized;
+    }
+
+    const updated = await withTx(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(patients)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .limit(1);
+      if (!existing) return null;
+
+      const patch: Record<string, unknown> = {};
+      if (fullNameAr !== undefined) patch['fullNameAr'] = String(fullNameAr).trim();
+      if (fullName !== undefined) patch['fullName'] = String(fullName).trim() || existing.fullNameAr;
+      if (phone !== undefined) patch['phone'] = String(phone).trim();
+      if (normalizedGender !== undefined) patch['gender'] = normalizedGender;
+      if (normalizedDob !== undefined) patch['dateOfBirth'] = normalizedDob;
+      if (address !== undefined) patch['address'] = address ? String(address).trim() : null;
+      if (email !== undefined) patch['email'] = email && String(email).trim() ? String(email).trim() : null;
+
+      if (Object.keys(patch).length === 0) {
+        return existing;
+      }
+
+      const [next] = await tx
+        .update(patients)
+        .set(patch)
+        .where(and(eq(patients.id, patientId), eq(patients.clinicId, clinicId)))
+        .returning();
+
+      if (normalizedDob !== undefined) {
+        const findingCount = sqlite
+          .prepare('SELECT count(*) AS cnt FROM tooth_findings WHERE clinic_id = ? AND patient_id = ?')
+          .get(clinicId, patientId) as { cnt: number };
+        if (findingCount.cnt === 0) {
+          await tx
+            .update(odontograms)
+            .set({ dentitionType: getDefaultDentitionForDob(normalizedDob) })
+            .where(and(eq(odontograms.clinicId, clinicId), eq(odontograms.patientId, patientId)));
+        }
+      }
+
+      await recordAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'PATIENT_UPDATED',
+        entityType: 'patient',
+        entityId: patientId,
+        beforeState: existing,
+        afterState: next,
+      });
+
+      return next;
+    });
+
+    if (!updated) {
+      res.status(404).json({ error: 'المريض غير موجود.' });
+      return;
+    }
+    res.json({ patient: updated });
+  } catch (error) {
+    console.error('Update patient failed:', error);
+    res.status(500).json({ error: 'تعذر تحديث بيانات المريض.' });
   }
 });
 

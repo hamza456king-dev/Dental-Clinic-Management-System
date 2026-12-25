@@ -160,7 +160,10 @@ export function InventoryPurchasingView({
 
   const handleCreateMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!matSku.trim() || !matNameAr.trim() || !matUnit.trim()) return;
+    if (!matSku.trim() || !matNameAr.trim() || !matUnit.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى تعبئة رمز المادة (SKU) والاسم بالعربية والوحدة الأساسية.' : 'Please enter SKU, Arabic name, and base unit.' });
+      return;
+    }
     setBusy(true);
     setMsg(null);
     try {
@@ -197,7 +200,10 @@ export function InventoryPurchasingView({
 
   const handleCreateSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supNameAr.trim()) return;
+    if (!supNameAr.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى إدخال اسم المورد بالعربية.' : 'Please enter supplier name.' });
+      return;
+    }
     setBusy(true);
     setMsg(null);
     try {
@@ -242,6 +248,7 @@ export function InventoryPurchasingView({
       !lotNumber.trim() ||
       !expiryDate
     ) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى تعبئة جميع حقول أمر الشراء والدفعة وتاريخ الصلاحية.' : 'Please fill all purchase invoice, lot, and expiry date fields.' });
       return;
     }
     setBusy(true);
@@ -321,7 +328,10 @@ export function InventoryPurchasingView({
 
   const handlePartialReturn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveReturnLotId || !returnQty.trim() || !returnReason.trim()) return;
+    if (!effectiveReturnLotId || !returnQty.trim() || !returnReason.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى اختيار الدفعة وإدخال الكمية وسبب المرتجع.' : 'Please select a lot and enter return quantity and reason.' });
+      return;
+    }
     setBusy(true);
     setMsg(null);
     try {
@@ -352,7 +362,10 @@ export function InventoryPurchasingView({
 
   const handleAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveAdjLotId || !adjQty.trim() || !adjReason.trim()) return;
+    if (!effectiveAdjLotId || !adjQty.trim() || !adjReason.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى اختيار الدفعة وإدخال الكمية وسبب الحركة المخزنية.' : 'Please select a lot and enter quantity and reason.' });
+      return;
+    }
     setBusy(true);
     setMsg(null);
     try {
@@ -473,7 +486,7 @@ export function InventoryPurchasingView({
       )}
 
       {showNewMaterial && (
-        <form onSubmit={handleCreateMaterial} className="rounded-xl border border-[#BFE3F8] bg-[#EBF6FD]/50 p-5 space-y-3">
+        <form noValidate onSubmit={handleCreateMaterial} className="rounded-xl border border-[#BFE3F8] bg-[#EBF6FD]/50 p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-[#142D4E]">
               {lang === 'ar' ? 'تعريف مادة مخزنية جديدة' : 'Register New Inventory Material'}
@@ -541,7 +554,7 @@ export function InventoryPurchasingView({
       )}
 
       {showNewSupplier && (
-        <form onSubmit={handleCreateSupplier} className="rounded-xl border border-[#BFE3F8] bg-[#EBF6FD]/50 p-5 space-y-3">
+        <form noValidate onSubmit={handleCreateSupplier} className="rounded-xl border border-[#BFE3F8] bg-[#EBF6FD]/50 p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-[#142D4E]">
               {lang === 'ar' ? 'إضافة مورد جديد' : 'Register New Supplier'}
@@ -917,7 +930,7 @@ export function InventoryPurchasingView({
 
       {subTab === 'purchasing' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <form onSubmit={handleCreatePO} className="lg:col-span-5 rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-3 h-fit">
+          <form noValidate onSubmit={handleCreatePO} className="lg:col-span-5 rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-3 h-fit">
             <div className="flex items-center gap-2 mb-2">
               <Plus className="h-4 w-4 text-[#1686D9]" />
               <h2 className="text-base font-semibold text-[#142D4E]">
@@ -1166,7 +1179,7 @@ export function InventoryPurchasingView({
           {/* Separated Return vs Waste / Damage / Adjustment workflows */}
           <div className="lg:col-span-5 space-y-6">
             {/* 1. Partial Physical Return to Lot (Dedicated endpoint /stock-movements/return) */}
-            <form onSubmit={handlePartialReturn} className="rounded-xl border border-[#BFE3F8] bg-white p-6 space-y-3">
+            <form noValidate onSubmit={handlePartialReturn} className="rounded-xl border border-[#BFE3F8] bg-white p-6 space-y-3">
               <div className="flex items-center gap-2">
                 <RotateCcw className="h-4 w-4 text-[#1686D9]" />
                 <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'partialReturn')}</h2>
@@ -1217,7 +1230,7 @@ export function InventoryPurchasingView({
             </form>
 
             {/* 2. Waste / Damage / Count Adjustment (Dedicated endpoint /stock-movements/adjust) */}
-            <form onSubmit={handleAdjustment} className="rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-3">
+            <form noValidate onSubmit={handleAdjustment} className="rounded-xl border border-[#DCEAF3] bg-white p-6 space-y-3">
               <h2 className="text-base font-semibold text-[#142D4E]">
                 {lang === 'ar' ? 'تسجيل هدر / تلف / تسوية جرد' : 'Record Waste / Damage / Adjustment'}
               </h2>

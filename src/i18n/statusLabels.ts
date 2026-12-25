@@ -62,6 +62,7 @@ export const STATUS_LABELS: Record<string, { ar: string; en: string }> = {
   fracture: { ar: 'كسر', en: 'Fracture' },
   veneer: { ar: 'فينير', en: 'Veneer' },
   ortho: { ar: 'تقويم', en: 'Orthodontics' },
+  extraction: { ar: 'قلع', en: 'Extraction' },
 
   // Allergy severity
   mild: { ar: 'خفيفة', en: 'Mild' },
@@ -503,3 +504,14 @@ export function formatClinicMoney(
     return `${String(amount)} ${code}`;
   }
 }
+
+export function formatIncompleteReason(reason: string | null | undefined, lang: Lang): string {
+  if (!reason) return '';
+  if (lang === 'en') return reason;
+  return reason
+    .replace(/Missing dentist hourly rate for labor cost/gi, 'أجر الساعة للطبيب غير محدد لتكلفة العمالة')
+    .replace(/Missing FX rate snapshot/gi, 'لقطة سعر الصرف مفقودة')
+    .replace(/Missing lot unit cost/gi, 'تكلفة وحدة الدفعة مفقودة')
+    .replace(/Missing rate/gi, 'سعر مفقود');
+}
+

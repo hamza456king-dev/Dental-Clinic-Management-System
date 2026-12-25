@@ -9,9 +9,10 @@ export function createRateLimiter(options: {
   windowMs: number;
   maxRequests: number;
   keyPrefix: string;
+  keyGenerator?: (req: Request) => string;
 }) {
   const buckets = new Map<string, RateBucket>();
-  const { windowMs, maxRequests, keyPrefix } = options;
+  const { windowMs, maxRequests, keyPrefix, keyGenerator } = options;
 
   return (req: Request, res: Response, next: NextFunction): void => {
     const now = Date.now();
@@ -26,7 +27,7 @@ export function createRateLimiter(options: {
       (typeof req.ip === 'string' && req.ip) ||
       (typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress) ||
       'unknown';
-    const key = `${keyPrefix}:${clientIp}`;
+    const key = keyGenerator ? keyGenerator(req) : `${keyPrefix}:${clientIp}`;
 
     const current = buckets.get(key);
     if (!current || current.resetAt <= now) {

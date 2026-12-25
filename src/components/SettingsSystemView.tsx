@@ -97,29 +97,8 @@ export function SettingsSystemView({
     user.role === 'clinic_manager';
 
   async function loadSystemData() {
-    const [sysRes, backupsRes] = await Promise.all([
-      apiFetch<SystemInfo>('/system/info').catch(() => null),
-      isManager
-        ? apiFetch<{ backups: BackupRecord[] }>('/system/backups').catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    if (backupsRes) {
-      const nextBackups = backupsRes.backups || [];
-      setBackups(nextBackups);
-      if (sysRes) {
-        setInfo({
-          ...sysRes,
-          backupCount: nextBackups.length,
-          lastBackupAt: nextBackups[0]?.createdAt ?? sysRes.lastBackupAt,
-        });
-      } else {
-        setInfo((prev) =>
-          prev
-            ? { ...prev, backupCount: nextBackups.length, lastBackupAt: nextBackups[0]?.createdAt ?? prev.lastBackupAt }
-            : prev,
-        );
-      }
-    } else if (sysRes) {
+    const sysRes = await apiFetch<SystemInfo>('/system/info').catch(() => null);
+    if (sysRes) {
       setInfo(sysRes);
     }
   }
@@ -128,66 +107,47 @@ export function SettingsSystemView({
     void loadSystemData();
   }, [isManager]);
 
-  async function handleBackupNow() {
-    setBusy('backup');
+  async function handleExportJson() {
+    setBusy('export_json');
     try {
-      const res = await apiJson<{
-        backups?: BackupRecord[];
-        backupCount?: number;
-        lastBackupAt?: string | null;
-      }>('/system/backups', 'POST', {});
-      if (Array.isArray(res.backups)) {
-        const nextBackups = res.backups;
-        setBackups(nextBackups);
-        setInfo((prev) =>
-          prev
-            ? {
-                ...prev,
-                backupCount: res.backupCount ?? nextBackups.length,
-                lastBackupAt: res.lastBackupAt ?? nextBackups[0]?.createdAt ?? prev.lastBackupAt,
-              }
-            : prev,
-        );
-      }
-      onToast(isAr ? 'تم إنشاء نسخة احتياطية موثّقة ببصمة SHA-256.' : 'Verified SHA-256 backup created.');
-      await loadSystemData();
+      const res = await apiFetch<any>('/system/export-json');
+      const dataStr = JSON.stringify(res, null, 2);
+      const blob = new Blob([dataStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `clinic-${clinic.id.slice(0, 8)}-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      onToast(isAr ? 'تم تصدير بيانات العيادة بنجاح (JSON مقيد بعيادتك).' : 'Clinic JSON export successful.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Backup failed', 'error');
+      onToast(err instanceof Error ? err.message : 'Export failed', 'error');
     } finally {
       setBusy(null);
     }
   }
 
-  async function handleRestore(filename: string) {
-    setBusy('restore');
-    try {
-      const res = await apiJson<{
-        backups?: BackupRecord[];
-        backupCount?: number;
-        lastBackupAt?: string | null;
-      }>(`/system/backups/${encodeURIComponent(filename)}/restore`, 'POST', {});
-      if (Array.isArray(res.backups)) {
-        const nextBackups = res.backups;
-        setBackups(nextBackups);
-        setInfo((prev) =>
-          prev
-            ? {
-                ...prev,
-                backupCount: res.backupCount ?? nextBackups.length,
-                lastBackupAt: res.lastBackupAt ?? nextBackups[0]?.createdAt ?? prev.lastBackupAt,
-              }
-            : prev,
-        );
+  async function handleImportJsonFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const json = JSON.parse(String(reader.result || '{}'));
+        setBusy('import_json');
+        const res = await apiJson<{ ok: boolean; safetyBackup: string }>('/system/import-json', 'POST', json);
+        onToast(isAr ? `تمت استعادة بيانات العيادة بنجاح (تم أخذ نسخة أمان: ${res.safetyBackup}).` : 'Clinic data restored from JSON successfully.');
+        await loadSystemData();
+        await onRefreshBootstrap();
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'Import failed', 'error');
+      } finally {
+        setBusy(null);
       }
-      setRestoreTarget(null);
-      onToast(isAr ? 'تمت استعادة قاعدة البيانات بنجاح.' : 'Database restored successfully.');
-      await loadSystemData();
-      await onRefreshBootstrap();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Restore failed', 'error');
-    } finally {
-      setBusy(null);
-    }
+    };
+    reader.readAsText(file, 'utf-8');
   }
 
   async function handlePurgeSampleData() {
@@ -375,12 +335,12 @@ export function SettingsSystemView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold text-[var(--color-text-main)]">
-            {isAr ? 'الإعدادات، النسخ الاحتياطي والأمان المحلي' : 'Settings, Backup & Local Security'}
+            {isAr ? 'الإعدادات، النسخ الاحتياطي وأمان الخادم' : 'Settings, Backup & Server Security'}
           </h2>
           <p className="mt-0.5 text-sm text-[var(--color-text-muted)]">
             {isAr
-              ? 'إدارة قاعدة البيانات المحلية، سجل التدقيق، صلاحيات الكادر، والمظهر.'
-              : 'Manage local database, audit trail, staff permissions, and appearance.'}
+              ? 'إدارة قاعدة بيانات الخادم (SQLite)، سجل التدقيق، صلاحيات الكادر، والمظهر.'
+              : 'Manage server SQLite database, audit trail, staff permissions, and appearance.'}
           </p>
         </div>
       </div>
@@ -391,41 +351,43 @@ export function SettingsSystemView({
           <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
             <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
               <HardDrive className="h-4 w-4 text-[var(--color-primary)]" />
-              {isAr ? 'حجم قاعدة البيانات' : 'Database Size'}
+              {isAr ? 'قاعدة بيانات الخادم (SQLite)' : 'Server Database (SQLite)'}
             </div>
-            <div className="mt-2 font-mono text-xl font-bold text-[var(--color-text-main)] tabular-nums">
-              {formatBytes(info.dbSizeBytes)}
+            <div className="mt-2 font-mono text-lg font-bold text-[var(--color-text-main)] tabular-nums">
+              {info.tableCount} {isAr ? 'جدول · وضع ' : 'tables · '}
+              <span className="uppercase">{info.journalMode}</span>
             </div>
             <div className="mt-1 text-[11px] text-[var(--color-text-muted)]">
-              {isAr ? 'تخزين محلي آمن' : 'Local clinic storage'}
+              {isAr ? 'حفظ فوري عبر الخادم (معزول لكل عيادة)' : 'Server-backed persistent storage (tenant-isolated)'}
             </div>
           </div>
 
           <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
             <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
               <Database className="h-4 w-4 text-[var(--color-success)]" />
-              {isAr ? 'سلامة قاعدة البيانات المحلية' : 'Database Integrity'}
+              {isAr ? 'سلامة قاعدة البيانات' : 'Database Integrity'}
             </div>
             <div className="mt-2 text-xl font-bold text-[var(--color-success)]">
               {info.integrityOk ? (isAr ? 'سليم' : 'Healthy') : (isAr ? 'خطأ' : 'Error')}
             </div>
             <div className="mt-1 text-[11px] text-[var(--color-text-muted)] tabular-nums">
-              {info.patientCount} {isAr ? 'مريض مسجّل' : 'patients'}
+              {info.patientCount} {isAr ? 'مريض' : 'patients'}
+              {typeof info.appointmentCount === 'number' ? ` · ${info.appointmentCount} ${isAr ? 'موعد' : 'appts'}` : ''}
+              {typeof info.invoiceCount === 'number' ? ` · ${info.invoiceCount} ${isAr ? 'فاتورة' : 'invoices'}` : ''}
             </div>
           </div>
 
           <div className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
             <div className="flex items-center gap-2 text-xs text-[var(--color-text-muted)]">
               <Download className="h-4 w-4 text-[var(--color-accent)]" />
-              {isAr ? 'النسخ الاحتياطية' : 'Backups'}
+              {isAr ? 'النسخ الاحتياطي وسجل التدقيق' : 'Backups & Audit Trail'}
             </div>
-            <div className="mt-2 font-mono text-xl font-bold text-[var(--color-text-main)] tabular-nums">
-              {isManager ? backups.length : info.backupCount}
+            <div className="mt-2 font-mono text-base font-bold text-emerald-700 tabular-nums">
+              {info.auditLogCount} {isAr ? 'حدث تدقيق موثّق' : 'audit events'}
             </div>
             <div className="mt-1 text-[11px] text-[var(--color-text-muted)]">
-              {(isManager ? backups[0]?.createdAt : info.lastBackupAt)?.slice(0, 10) || (isAr ? 'لا يوجد بعد' : 'None yet')}
+              {isAr ? 'نسخ JSON مقيدة للعيادة + نسخ SQLite تلقائي يومي' : 'Clinic-scoped JSON export + daily SQLite WAL backup'}
             </div>
-          <p className="mt-2 text-xs text-amber-700">{isAr?'تنبيه: الاستعادة تشمل قاعدة البيانات كاملة، للمدير فقط':'Restore covers full DB admin only'}</p>
           </div>
         </div>
       )}
@@ -495,107 +457,44 @@ export function SettingsSystemView({
         <>
           {/* Backups & Audit Verification */}
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-            <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5">
+            <section className="rounded-2xl border border-[var(--color-border)] bg-[var(--color-surface)] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-[var(--color-text-main)]">
-                    {isAr ? 'النسخ الاحتياطي والاستعادة' : 'Backup & Restore'}
+                    {isAr ? 'نسخ واستعادة بيانات العيادة (JSON آمن ومقيد بعيادتك)' : 'Clinic Backup & Restore (Secure Scoped JSON)'}
                   </h3>
                   <p className="text-xs text-[var(--color-text-muted)]">
-                    {isAr ? 'نسخ فوري آمن أثناء العمل مع بصمة SHA-256 وحفظ آخر 30 نسخة.' : 'Safe live backup with SHA-256 verification (retains last 30).'}
+                    {isAr
+                      ? 'النسخ الاحتياطي والاستعادة مقيدان بعيادتك الحالية فقط. لا يتم المساس أو الاطلاع على أي بيانات لعيادات أخرى.'
+                      : 'Backups and restores are strictly restricted to your current clinic only. No data from other clinics is exposed.'}
                   </p>
                 </div>
                 <button
                   type="button"
-                  disabled={busy === 'backup'}
-                  onClick={handleBackupNow}
+                  disabled={busy === 'export_json'}
+                  onClick={handleExportJson}
                   className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--color-primary)] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[var(--color-primary-hover)] disabled:opacity-60"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  {busy === 'backup' ? (isAr ? 'جارٍ النسخ...' : 'Backing up...') : isAr ? 'نسخ احتياطي الآن' : 'Backup Now'}
+                  {busy === 'export_json' ? (isAr ? 'جارٍ التصدير...' : 'Exporting...') : isAr ? 'تصدير نسخة العيادة JSON' : 'Export Clinic JSON'}
                 </button>
               </div>
 
-              <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>
-                  {isAr
-                    ? 'تنبيه مهم: تُحفظ بيانات العيادة محلياً على هذا الجهاز/الخادم فقط. مسح بيانات التخزين المحلي دون نسخة احتياطية خارجية سيؤدي لفقدان البيانات.'
-                    : 'Important: Clinic data is stored locally on this machine/server. Clearing local storage without an external backup will result in permanent data loss.'}
-                </span>
-              </div>
-
-              <div className="mt-4 max-h-64 space-y-2 overflow-y-auto">
-                {backups.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--color-border)] p-4 text-center text-xs text-[var(--color-text-muted)]">
-                    {isAr ? 'لا توجد نسخ احتياطية بعد. أنشئ أول نسخة الآن.' : 'No backups yet. Create your first backup now.'}
-                  </div>
-                ) : (
-                  backups.map((b) => (
-                    <div
-                      key={b.filename}
-                      className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2.5"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-mono text-xs font-semibold text-[var(--color-text-main)]">
-                          {b.filename}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--color-text-muted)] tabular-nums flex flex-wrap items-center gap-x-2">
-                          <span>{formatLocalDateTime(b.createdAt, lang)}</span>
-                          <span>·</span>
-                          <span className="font-mono">{formatBytes(b.sizeBytes)}</span>
-                          <span>·</span>
-                          <span>{formatStatusLabel(b.triggerType, lang)}</span>
-                          <span>·</span>
-                          <span className={b.verified ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
-                            {b.verified
-                              ? isAr ? 'موثّقة SHA-256' : 'SHA-256 Verified'
-                              : isAr ? 'غير موثقة' : 'Unverified'}
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setRestoreTarget(b.filename)}
-                        className="inline-flex min-h-[44px] sm:min-h-[32px] shrink-0 items-center gap-1 rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--color-text-main)] hover:border-amber-500 hover:text-amber-600"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        {isAr ? 'استعادة' : 'Restore'}
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {restoreTarget && (
-                <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-                  <div className="flex items-start gap-2 font-semibold text-amber-800 dark:text-amber-300">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>
-                      {isAr
-                        ? `سيتم إنشاء نسخة أمان تلقائية قبل استعادة ${restoreTarget}. هل تريد المتابعة؟`
-                        : `A safety snapshot will be created before restoring ${restoreTarget}. Proceed?`}
-                    </span>
-                  </div>
-                  <div className="mt-2.5 flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={busy === 'restore'}
-                      onClick={() => handleRestore(restoreTarget)}
-                      className="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700"
-                    >
-                      {busy === 'restore' ? '...' : isAr ? 'نعم، استعد الآن' : 'Yes, Restore'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRestoreTarget(null)}
-                      className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 font-semibold text-[var(--color-text-main)]"
-                    >
-                      {isAr ? 'إلغاء' : 'Cancel'}
-                    </button>
-                  </div>
+              <div className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] p-4 space-y-3">
+                <div className="text-xs font-semibold text-[var(--color-text-main)]">
+                  {isAr ? 'استعادة بيانات العيادة من ملف JSON سابق:' : 'Restore clinic data from a previous JSON backup:'}
                 </div>
-              )}
+                <label className="cursor-pointer inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-2 rounded-xl border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-2 text-xs font-semibold text-[var(--color-text-main)] hover:border-[var(--color-primary)]">
+                  <Upload className="h-4 w-4 text-[var(--color-primary)]" />
+                  {busy === 'import_json' ? (isAr ? 'جارٍ الاستعادة...' : 'Restoring...') : isAr ? 'اختر ملف JSON للاستعادة' : 'Choose JSON Backup File'}
+                  <input type="file" accept=".json,application/json" className="hidden" onChange={handleImportJsonFile} />
+                </label>
+                <p className="text-[11px] text-[var(--color-text-muted)]">
+                  {isAr
+                    ? 'ملاحظة: يتم التحقق تلقائياً من أن ملف JSON ينتمي لعيادتك وأن معرّف العيادة يتطابق تماماً، مع إنشاء نسخة أمان تلقائية قبل الاستعادة.'
+                    : 'Note: Automatically verifies that the JSON file belongs to your clinic and matches your clinic ID, creating an automatic safety snapshot before restore.'}
+                </p>
+              </div>
             </section>
 
             {/* Audit Chain & License & Sample Seed */}

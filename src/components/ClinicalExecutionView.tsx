@@ -23,7 +23,7 @@ import type {
   TreatmentPlan,
 } from '../types/clinic.ts';
 import { formatMoney, t } from '../i18n/translations.ts';
-import { formatStatusLabel, localizeApiError } from '../i18n/statusLabels.ts';
+import { formatIncompleteReason, formatStatusLabel, localizeApiError } from '../i18n/statusLabels.ts';
 import { formatDecimalString } from '../lib/decimal.ts';
 import { comparePatientFileNumber, isValidFdiTooth } from '../lib/validation.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
@@ -626,7 +626,7 @@ export function ClinicalExecutionView({
               >
                 {patientEncounters.map((enc) => (
                   <option key={enc.id} value={enc.id}>
-                    {new Date(enc.startedAt).toISOString().slice(0, 10)} — {enc.chiefComplaint || enc.status}
+                    {new Date(enc.startedAt).toISOString().slice(0, 10)} — {enc.chiefComplaint || formatStatusLabel(enc.status, lang)}
                   </option>
                 ))}
               </select>
@@ -853,7 +853,7 @@ export function ClinicalExecutionView({
                         <div className="flex items-center gap-1.5 text-amber-700 font-medium">
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                           <span>
-                            {t(lang, 'costIncomplete')}: {ex.costSnapshot.incompleteReason || t(lang, 'incompleteData')}
+                            {t(lang, 'costIncomplete')}: {formatIncompleteReason(ex.costSnapshot.incompleteReason, lang) || t(lang, 'incompleteData')}
                           </span>
                         </div>
                       )}

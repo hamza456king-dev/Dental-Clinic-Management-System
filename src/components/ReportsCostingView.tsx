@@ -32,6 +32,7 @@ import {
   formatClinicDateTime,
   formatEntityRef,
   formatEntityTypeLabel,
+  formatIncompleteReason,
   formatRoleLabel,
   localizeApiError,
 } from '../i18n/statusLabels.ts';
@@ -82,7 +83,8 @@ export function ReportsCostingView({
   const [staffEmail, setStaffEmail] = useState('');
   const [staffNameAr, setStaffNameAr] = useState('');
   const [staffNameEn, setStaffNameEn] = useState('');
-  const [staffRole, setStaffRole] = useState<'dentist' | 'receptionist' | 'inventory_manager' | 'accountant' | 'clinic_admin'>('dentist');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [staffRole, setStaffRole] = useState<'dentist' | 'assistant' | 'receptionist' | 'inventory_manager' | 'accountant' | 'clinic_admin'>('dentist');
   const [staffSpecialty, setStaffSpecialty] = useState('');
   const [staffHourlyRate, setStaffHourlyRate] = useState('');
   const [staffBusy, setStaffBusy] = useState(false);
@@ -159,6 +161,7 @@ export function ReportsCostingView({
           email: staffEmail.trim().toLowerCase(),
           fullName: (staffNameEn || staffNameAr).trim(),
           fullNameAr: staffNameAr.trim(),
+          password: staffPassword,
           role: staffRole,
           specialty: staffSpecialty.trim() || undefined,
           hourlyRate: staffHourlyRate.trim() || '0.00',
@@ -171,6 +174,7 @@ export function ReportsCostingView({
         setStaffEmail('');
         setStaffNameAr('');
         setStaffNameEn('');
+        setStaffPassword('');
         setStaffSpecialty('');
         setStaffHourlyRate('');
         setShowAddStaff(false);
@@ -616,7 +620,7 @@ export function ReportsCostingView({
                       <td className="py-3 px-4 text-end font-mono tabular-nums text-xs whitespace-nowrap">{formatMoney(s.depreciationCost)}</td>
                       <td className="py-3 px-4 text-end font-mono tabular-nums font-semibold whitespace-nowrap">
                         {s.isIncomplete ? (
-                          <span className="text-amber-700" title={s.incompleteReason ?? ''}>
+                          <span className="text-amber-700" title={formatIncompleteReason(s.incompleteReason, lang)}>
                             {t(lang, 'costIncomplete')}
                           </span>
                         ) : (
@@ -665,7 +669,7 @@ export function ReportsCostingView({
 
           {showAddStaff && (
             <form onSubmit={handleAddStaff} className="rounded-lg border border-[#BFE3F8] bg-[#EBF6FD]/50 p-4 space-y-2.5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <input
                   type="email"
                   required
@@ -674,8 +678,17 @@ export function ReportsCostingView({
                   placeholder={lang === 'ar' ? 'البريد الإلكتروني للدخول *' : 'Sign-In Email *'}
                   className="rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs font-mono"
                 />
+                <input
+                  type="password"
+                  required
+                  value={staffPassword}
+                  onChange={(e) => setStaffPassword(e.target.value)}
+                  placeholder={lang === 'ar' ? 'كلمة المرور (8+ أحرف) *' : 'Password (8+ chars) *'}
+                  className="rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs font-mono"
+                />
                 <select value={staffRole} onChange={(e) => setStaffRole(e.target.value as typeof staffRole)} className="rounded-lg border border-[#DCEAF3] bg-white px-2.5 py-1.5 text-xs">
                   <option value="dentist">{lang === 'ar' ? 'طبيب أسنان (Dentist)' : 'Dentist'}</option>
+                  <option value="assistant">{lang === 'ar' ? 'مساعد طبيب (Assistant)' : 'Assistant'}</option>
                   <option value="receptionist">{lang === 'ar' ? 'استقبال (Receptionist)' : 'Receptionist'}</option>
                   <option value="inventory_manager">{lang === 'ar' ? 'أمين مستودع (Inventory)' : 'Inventory Manager'}</option>
                   <option value="accountant">{lang === 'ar' ? 'محاسب (Accountant)' : 'Accountant'}</option>
@@ -721,7 +734,7 @@ export function ReportsCostingView({
                 </button>
                 <button
                   type="submit"
-                  disabled={staffBusy || !staffEmail.trim() || !staffNameAr.trim()}
+                  disabled={staffBusy || !staffEmail.trim() || !staffNameAr.trim() || !staffPassword}
                   className="rounded-lg bg-[#1686D9] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] disabled:opacity-50"
                 >
                   {lang === 'ar' ? 'حفظ الموظف' : 'Save Staff'}

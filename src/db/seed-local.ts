@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { db, withTx } from './index.ts';
 import {
@@ -672,7 +673,11 @@ export async function seedFiveSamplePatients(
 }
 
 // Allow direct CLI run: npx tsx src/db/seed-local.ts
-if (import.meta.url === `file://${process.argv[1]}`) {
+const entryScript = process.argv[1] ? path.basename(process.argv[1]) : '';
+if (
+  import.meta.url === `file://${process.argv[1]}` &&
+  (entryScript === 'seed-local.ts' || entryScript === 'seed-local.js')
+) {
   (async () => {
     runMigrations();
     const [clinic] = await db.select().from(clinics).limit(1);

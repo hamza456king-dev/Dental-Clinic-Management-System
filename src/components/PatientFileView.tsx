@@ -45,6 +45,7 @@ import type {
 import { ErrorBoundary } from './ErrorBoundary.tsx';
 import { formatStatusLabel } from '../i18n/statusLabels.ts';
 import { apiFetch, apiJson } from '../lib/api.ts';
+import { calculateAgeYears } from '../lib/dentalConditions.ts';
 
 const DentalOdontogram3D = lazy(() =>
   import('./DentalOdontogram3D.tsx').then((m) => ({ default: m.DentalOdontogram3D })),
@@ -122,11 +123,8 @@ interface PatientFileViewProps {
 }
 
 function calcAge(dob: string | null): string {
-  if (!dob) return '—';
-  const d = new Date(dob);
-  if (isNaN(d.getTime())) return '—';
-  const diff = Date.now() - d.getTime();
-  return `${Math.max(0, Math.floor(diff / (365.25 * 86400_000)))}`;
+  const age = calculateAgeYears(dob);
+  return age === null ? '—' : String(age);
 }
 
 const kwDate=(s?:string|null)=>s?new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kuwait'}).format(new Date(s)):'';
@@ -160,7 +158,7 @@ export function PatientFileView({
     respiratoryCondition: false,
     changeNote: '',
   });
-  const [newAllergy, setNewAllergy] = useState({ allergen: '', severity: 'severe', reaction: '' });
+  const [newAllergy, setNewAllergy] = useState({ allergen: '', severity: 'moderate', reaction: '' });
   const [newMed, setNewMed] = useState({ medicationName: '', dosage: '', frequency: '' });
 
   // Radiology upload & lightbox
@@ -231,7 +229,7 @@ export function PatientFileView({
     if (!newAllergy.allergen.trim()) return;
     try {
       await apiJson(`/patients/${patientId}/allergies`, 'POST', newAllergy);
-      setNewAllergy({ allergen: '', severity: 'severe', reaction: '' });
+      setNewAllergy({ allergen: '', severity: 'moderate', reaction: '' });
       onToast(isAr ? 'تم تسجيل الحساسية الطبية.' : 'Allergy recorded.');
       await loadFile();
     } catch (err) {
@@ -515,7 +513,7 @@ export function PatientFileView({
                   data.toothFindings.map((f) => (
                     <div key={f.id} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-surface-subtle)] px-3 py-2 text-xs">
                       <div className="font-mono font-bold text-[var(--color-primary)]">#{f.toothNumber}</div>
-                      <div className="text-[var(--color-text-main)]">{f.condition}</div>
+                      <div className="text-[var(--color-text-main)]">{formatStatusLabel(f.condition, lang)}</div>
                     </div>
                   ))
                 )}
@@ -545,8 +543,10 @@ export function PatientFileView({
             <DentalOdontogram3D
               lang={lang}
               patientId={patientId}
+              patientDob={patient.dateOfBirth}
               findings={data.toothFindings}
               historyEvents={data.toothHistoryEvents}
+              plannedItems={data.treatmentPlans.flatMap((pl) => pl.items.map((it) => ({ id: it.id, planId: pl.id, templateId: '', templateVersionId: '', toothNumber: it.toothNumber, quantity: '1', estimatedUnitPrice: it.estimatedUnitPrice, estimatedCost: '0', currencyCode: 'USD', status: it.status, notes: null })))}
               executions={data.procedureExecutions}
               templates={data.templates}
               defaultMode={user.preferences?.odontogramMode || '3d'}
@@ -597,7 +597,7 @@ export function PatientFileView({
                       <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[var(--color-text-main)]">
                         <span>{isAr ? item.title : item.titleEn}</span>
                         {item.toothNumber && <span className="font-mono text-[var(--color-primary)]">#{item.toothNumber}</span>}
-                        {item.status && <span className="rounded bg-[var(--color-surface)] px-1.5 py-0.5 text-[10px] font-mono text-[var(--color-text-muted)]">{item.status}</span>}
+                        {item.status && <span className="rounded bg-[var(--color-surface)] px-1.5 py-0.5 text-[10px] text-[var(--color-text-muted)]">{formatStatusLabel(item.status, lang)}</span>}
                       </div>
                       {item.subtitle && <div className="mt-1 text-xs text-[var(--color-text-muted)]">{item.subtitle}</div>}
                     </div>
@@ -791,7 +791,7 @@ export function PatientFileView({
                 {allergies.map((a) => (
                   <div key={a.id} className="flex items-center justify-between rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs">
                     <span className="font-bold text-rose-700 dark:text-rose-300">{a.allergen}</span>
-                    <span className="font-mono text-[11px]">{a.severity}</span>
+                    <span className="text-[11px] font-medium">{formatStatusLabel(a.severity, lang)}</span>
                   </div>
                 ))}
               </div>

@@ -1179,4 +1179,15 @@ export const ownerClaims = sqliteTable('owner_claims', {
   consumedAt: text('consumed_at').notNull().$defaultFn(nowIso),
 });
 
+export const passwordResetTokens = sqliteTable('password_reset_tokens', {
+  id: text('id').primaryKey().$defaultFn(uuid),
+  clinicId: text('clinic_id').references(() => clinics.id).notNull(),
+  userId: text('user_id').references(() => users.id).notNull(),
+  tokenHash: text('token_hash').notNull().unique(),
+  expiresAt: text('expires_at').notNull(),
+  usedAt: text('used_at'),
+  createdAt: text('created_at').notNull().$defaultFn(nowIso),
+});
+
+
 

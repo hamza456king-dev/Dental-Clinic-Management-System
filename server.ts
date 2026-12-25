@@ -110,6 +110,47 @@ async function startServer() {
     });
   });
 
+  function csrfProtectionMiddleware(req: express.Request, res: express.Response, next: express.NextFunction): void {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      next();
+      return;
+    }
+    if (req.headers['x-requested-with'] === 'DentalClinicOS') {
+      next();
+      return;
+    }
+    const origin = req.headers.origin;
+    const referer = req.headers.referer;
+    const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || '';
+    const checkSource = origin || referer;
+    if (!checkSource) {
+      res.status(403).json({ error: 'Forbidden: Missing Origin or Referer header (CSRF protection)' });
+      return;
+    }
+    try {
+      const sourceUrl = new URL(checkSource);
+      const sourceHost = sourceUrl.host;
+      const cleanHost = host.split(',')[0].trim();
+      if (
+        sourceHost === cleanHost ||
+        sourceHost.endsWith('.run.app') ||
+        sourceHost === 'localhost' ||
+        sourceHost.startsWith('localhost:') ||
+        sourceHost === '127.0.0.1' ||
+        sourceHost.startsWith('127.0.0.1:')
+      ) {
+        next();
+        return;
+      }
+      res.status(403).json({ error: 'Forbidden: Origin or Referer does not match host (CSRF protection)' });
+    } catch {
+      res.status(403).json({ error: 'Forbidden: Invalid Origin or Referer URL' });
+    }
+  }
+
+  app.use('/api/v1', csrfProtectionMiddleware);
+
   app.use('/api/v1', setupRouter);
   app.use('/api/v1', clinicalRouter);
   app.use('/api/v1', financeInventoryRouter);

@@ -116,6 +116,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [selectedPatientId, setSelectedPatientId] = useState<string | null>(null);
   const [openedPatientFileId, setOpenedPatientFileId] = useState<string | null>(null);
+  const [appointmentsViewMode, setAppointmentsViewMode] = useState<'list' | 'day' | 'week'>('list');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
@@ -753,16 +754,6 @@ export default function App() {
               {t(lang, 'bookAppointment')}
             </button>
 
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              title={t(lang, 'signOut')}
-              aria-label={t(lang, 'signOut')}
-              className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap shrink-0"
-            >
-              <LogOut className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-              <span className="hidden lg:inline">{t(lang, 'signOut')}</span>
-            </button>
           </div>
         </header>
 
@@ -839,12 +830,18 @@ export default function App() {
                   canViewFinancials={canViewFinancials}
                   canViewInventory={canViewInventory}
                   onNavigate={setActiveTab}
+                  onOpenCalendar={() => {
+                    setAppointmentsViewMode('week');
+                    setActiveTab('appointments');
+                  }}
                 />
               )}
 
               {activeTab === 'appointments' && (
                 <AppointmentsView
                   lang={lang}
+                  initialViewMode={appointmentsViewMode}
+                  onViewModeChange={setAppointmentsViewMode}
                   appointments={appointments}
                   patients={patients}
                   staff={bootstrap?.staff ?? []}

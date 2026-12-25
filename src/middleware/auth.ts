@@ -63,6 +63,7 @@ const ROLE_PERMISSIONS: Record<ClinicRole, string[]> = {
     'reports:view',
   ],
   accountant: [
+    'patients:read',
     'inventory:read',
     'purchasing:manage',
     'finance:read',

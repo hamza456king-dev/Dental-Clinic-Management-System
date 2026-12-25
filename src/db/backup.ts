@@ -173,7 +173,10 @@ export function verifyBackupFile(filename: string): {
   };
 }
 
-export async function restoreDatabaseFromBackup(filename: string): Promise<{
+export async function restoreDatabaseFromBackup(
+  filename: string,
+  targetClinicId?: string,
+): Promise<{
   ok: boolean;
   preRestoreBackup: string;
   restoredFrom: string;
@@ -198,23 +201,36 @@ export async function restoreDatabaseFromBackup(filename: string): Promise<{
 
   const stagedPath = `${DB_PATH}.restore.tmp`;
   fs.copyFileSync(sourcePath, stagedPath);
-  const fd = fs.openSync(stagedPath, 'r+');
-  try {
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
 
-  const stagedConn = new Database(stagedPath, { readonly: true });
-  let stagedOk = false;
+  const stagedConn = new Database(stagedPath);
   try {
-    stagedOk = isSqliteIntegrityOk(stagedConn);
+    if (!isSqliteIntegrityOk(stagedConn)) {
+      stagedConn.close();
+      fs.unlinkSync(stagedPath);
+      throw new Error('BACKUP_INTEGRITY_CHECK_FAILED');
+    }
+
+    if (targetClinicId) {
+      const tables = stagedConn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>;
+
+      stagedConn.exec('BEGIN TRANSACTION;');
+      for (const t of tables) {
+        const cols = stagedConn.pragma(`table_info("${t.name}")`) as Array<{ name: string }>;
+        const hasClinicId = cols.some((c) => c.name === 'clinic_id');
+        if (hasClinicId) {
+          if (t.name === 'clinics') {
+            stagedConn.prepare('DELETE FROM clinics WHERE id != ?').run(targetClinicId);
+          } else {
+            stagedConn.prepare(`DELETE FROM ${t.name} WHERE clinic_id != ?`).run(targetClinicId);
+          }
+        }
+      }
+      stagedConn.exec('COMMIT;');
+    }
   } finally {
     stagedConn.close();
-  }
-  if (!stagedOk) {
-    fs.unlinkSync(stagedPath);
-    throw new Error('BACKUP_INTEGRITY_CHECK_FAILED');
   }
 
   for (const suffix of ['-wal', '-shm']) {

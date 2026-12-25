@@ -56,6 +56,7 @@ export function FinanceFxView({
   )?.rate;
 
   // Payment form: Single vs Multi-Currency Split mode
+  const [finTab, setFinTab] = useState<'invoices' | 'payments' | 'cash' | 'expenses'>('invoices');
   const [payMode, setPayMode] = useState<'single' | 'multi'>('single');
   const [payInvoiceId, setPayInvoiceId] = useState('');
   const [payCashAccountId, setPayCashAccountId] = useState('');
@@ -213,10 +214,16 @@ export function FinanceFxView({
 
   const handleRecordPayment = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectivePayInvoiceId) return;
+    if (!effectivePayInvoiceId) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى اختيار فاتورة لتسجيل الدفعة.' : 'Please select an invoice to record payment.' });
+      return;
+    }
 
     if (payMode === 'single') {
-      if (!effectivePayCashAccountId || !payAmount.trim()) return;
+      if (!effectivePayCashAccountId || !payAmount.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى اختيار الصندوق النقدي وإدخال مبلغ الدفعة.' : 'Please select a cash account and enter payment amount.' });
+      return;
+    }
       const selectedAcc = cashAccounts.find((c) => c.id === effectivePayCashAccountId);
       const selectedInv = invoices.find((i) => i.id === effectivePayInvoiceId);
       const accCurr = selectedAcc?.currencyCode || 'USD';
@@ -329,7 +336,14 @@ export function FinanceFxView({
 
   const handleSubmitClosing = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveCloseAccountId || !actualCountedCash.trim()) return;
+    if (hasNonZeroVariance && !varianceReason.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يوجد فرق في الجرد، يرجى كتابة سبب الفرق قبل التقديم.' : 'Variance detected; please enter a variance reason before submitting.' });
+      return;
+    }
+    if (!effectiveCloseAccountId || !actualCountedCash.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى اختيار الصندوق وإدخال الرصيد الفعلي المعدود.' : 'Please select an account and enter actual counted cash.' });
+      return;
+    }
     if (hasNonZeroVariance && !varianceReason.trim()) return;
     setConfirmAction({
       title: lang === 'ar' ? 'تقديم إغلاق الصندوق اليومي' : 'Submit Cash Shift Closing',
@@ -389,7 +403,10 @@ export function FinanceFxView({
   };
 
   const handleCreditNote = () => {
-    if (!effectiveAdjInvoiceId || !adjAmount.trim() || !adjReason.trim()) return;
+    if (!effectiveAdjInvoiceId || !adjAmount.trim() || !adjReason.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى اختيار الفاتورة وإدخال المبلغ والسبب للإشعار الدائن.' : 'Please select an invoice and enter credit note amount and reason.' });
+      return;
+    }
     const payload = {
       invoiceId: effectiveAdjInvoiceId,
       amount: adjAmount.trim(),
@@ -419,7 +436,10 @@ export function FinanceFxView({
   };
 
   const handleRefund = () => {
-    if (!effectiveAdjInvoiceId || !effectivePayCashAccountId || !adjAmount.trim() || !adjReason.trim()) return;
+    if (!effectiveAdjInvoiceId || !effectivePayCashAccountId || !adjAmount.trim() || !adjReason.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى اختيار الفاتورة والصندوق وإدخال المبلغ وسبب الاسترداد.' : 'Please select invoice, cash account, amount, and refund reason.' });
+      return;
+    }
     const payload = {
       invoiceId: effectiveAdjInvoiceId,
       cashAccountId: effectivePayCashAccountId,
@@ -451,7 +471,11 @@ export function FinanceFxView({
 
   const handleExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!expDesc.trim() || !effectiveExpAccountId || !expAmount.trim() || inFlightRef.current) return;
+    if (inFlightRef.current) return;
+    if (!expDesc.trim() || !effectiveExpAccountId || !expAmount.trim()) {
+      setMsg({ type: 'err', text: lang === 'ar' ? 'يرجى تعبئة وصف المصروف والصندوق والمبلغ.' : 'Please fill expense description, cash account, and amount.' });
+      return;
+    }
     const payload = {
       category: expCategory,
       description: expDesc.trim(),
@@ -586,66 +610,73 @@ export function FinanceFxView({
 
   return (
     <div className="space-y-6">
+      {/* Sub-tab Navigation for Billing & Finance */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="w-full sm:w-auto max-w-full overflow-x-auto flex items-center gap-1 p-1 bg-white border border-[#DCEAF3] rounded-lg">
+          <button
+            type="button"
+            onClick={() => setFinTab('invoices')}
+            className={`min-h-[44px] sm:min-h-[36px] shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              finTab === 'invoices' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
+            }`}
+          >
+            {lang === 'ar' ? `الفواتير (${invoices.length})` : `Invoices (${invoices.length})`}
+          </button>
+          <button
+            type="button"
+            onClick={() => setFinTab('payments')}
+            className={`min-h-[44px] sm:min-h-[36px] shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              finTab === 'payments' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
+            }`}
+          >
+            {lang === 'ar' ? 'المقبوضات والتسويات' : 'Payments & Adjustments'}
+          </button>
+          {canManageFinance && (
+            <>
+              <button
+                type="button"
+                onClick={() => setFinTab('cash')}
+                className={`min-h-[44px] sm:min-h-[36px] shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+                  finTab === 'cash' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
+                }`}
+              >
+                {lang === 'ar' ? 'الصناديق والإغلاق اليومي' : 'Cash Boxes & Closings'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setFinTab('expenses')}
+                className={`min-h-[44px] sm:min-h-[36px] shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+                  finTab === 'expenses' ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#52677D] hover:text-[#142D4E]'
+                }`}
+              >
+                {lang === 'ar' ? 'المصروفات' : 'Expenses'}
+              </button>
+            </>
+          )}
+        </div>
+        {approvedUnbilled.length > 0 && finTab !== 'invoices' && (
+          <button
+            type="button"
+            onClick={() => setFinTab('invoices')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#BFE3F8] bg-[#EBF6FD] px-3 py-1.5 text-xs font-semibold text-[#1686D9]"
+          >
+            <FilePlus2 className="h-3.5 w-3.5" />
+            <span>
+              {lang === 'ar'
+                ? `${approvedUnbilled.length} إجراء جاهز للفوترة`
+                : `${approvedUnbilled.length} ready to invoice`}
+            </span>
+          </button>
+        )}
+      </div>
+
       {msg && (
-        <div className={`rounded-xl border px-4 py-3 text-xs font-medium ${msg.type === 'ok' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-800'}`}>
+        <div role="alert" className={`rounded-xl border px-4 py-3 text-xs font-medium ${msg.type === 'ok' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-800'}`}>
           {msg.text}
         </div>
       )}
 
-      {/* Cash Accounts & FX Snapshot Strip — strictly hidden when caller lacks finance:fx/reports:view */}
-      {canManageFinance ? (
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {cashAccounts.length === 0 ? (
-          <div className="md:col-span-2 rounded-xl border border-[#DCEAF3] bg-white p-5 text-sm text-[#52677D]">
-            {lang === 'ar' ? 'لا توجد صناديق نقدية مهيأة بعد.' : 'No cash accounts configured yet.'}
-          </div>
-        ) : (
-          cashAccounts.map((acc) => (
-            <div key={acc.id} className="rounded-xl border border-[#DCEAF3] bg-white p-5">
-              <div className="text-xs text-[#52677D]">
-                {acc.currencyCode} · {formatStatusLabel(acc.accountType, lang)}
-              </div>
-              <div className="mt-1 text-sm font-semibold text-[#142D4E]">{lang === 'ar' ? acc.nameAr : acc.name}</div>
-              <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#142D4E]">
-                {acc.currentBalance === null ? '—' : formatMoney(acc.currentBalance, acc.currencyCode)}
-              </div>
-            </div>
-          ))
-        )}
-
-        <div className="rounded-xl border border-[#DCEAF3] bg-white p-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#142D4E]">{t(lang, 'updateFx')}</span>
-            <span className="text-xs font-mono text-[#1686D9]">
-              {activeUsdSypRate ? `1 USD = ${formatFxRateDisplay(activeUsdSypRate)} SYP` : lang === 'ar' ? 'غير محدد' : 'Not set'}
-            </span>
-          </div>
-          <div className="mt-3 flex flex-col min-[430px]:flex-row gap-2">
-            <input
-              type="text"
-              inputMode="decimal"
-              value={sypPerUsd}
-              onChange={(e) => setSypPerUsd(e.target.value)}
-              placeholder={activeUsdSypRate ? formatFxRateDisplay(activeUsdSypRate) : (lang === 'ar' ? 'السعر الجديد (SYP/USD)' : 'New SYP per USD')}
-              className="flex-1 min-w-0 rounded-lg border border-[#DCEAF3] px-3 py-1.5 text-sm font-mono tabular-nums"
-            />
-            <button
-              type="button"
-              onClick={handleUpdateFx}
-              disabled={!fxInputPositive}
-              className="min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#142D4E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0D213B] disabled:opacity-50 shrink-0"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t(lang, 'save')}</span>
-            </button>
-          </div>
-          <p className="mt-2 text-[11px] text-[#52677D] flex items-start gap-1">
-            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#1686D9]" />
-            <span>{t(lang, 'fxImmutabilityNote')}</span>
-          </p>
-        </div>
-      </div>
-      ) : (
+      {!canManageFinance && (
         <div className="rounded-xl border border-[#DCEAF3] bg-[#F1F8FC] px-4 py-3 flex items-center gap-2 text-xs text-[#142D4E]">
           <Info className="h-4 w-4 shrink-0 text-[#1686D9]" />
           <span>
@@ -656,6 +687,9 @@ export function FinanceFxView({
         </div>
       )}
 
+      {/* TAB 1: INVOICES & UNBILLED EXECUTIONS */}
+      {finTab === 'invoices' && (
+        <div className="space-y-6">
       {/* Unbilled Approved Executions */}
       {approvedUnbilled.length > 0 && (
         <section className="rounded-xl border border-[#BFE3F8] bg-[#EBF6FD]/50 p-5">
@@ -685,9 +719,7 @@ export function FinanceFxView({
         </section>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Invoices table + Cash Shift Closing History */}
-        <div className="lg:col-span-7 space-y-6 min-w-0">
+
           <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
             <div className="px-4 sm:px-6 py-4 border-b border-[#DCEAF3]">
               <h2 className="text-base font-semibold text-[#142D4E]">
@@ -803,127 +835,16 @@ export function FinanceFxView({
             )}
           </section>
 
-          {/* Daily Cash Shift Closing History */}
-          {canManageFinance && (
-          <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
-            <div className="px-4 sm:px-6 py-4 border-b border-[#DCEAF3] flex items-center gap-2">
-              <ClipboardList className="h-4 w-4 text-[#1686D9]" />
-              <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'closingHistory')}</h2>
-            </div>
-            {cashClosings.length === 0 ? (
-              <div className="p-8 text-center text-sm text-[#52677D]">
-                {lang === 'ar' ? 'لا توجد إغلاقات وردية مسجلة بعد.' : 'No shift closings recorded yet.'}
-              </div>
-            ) : (
-              <>
-                <div className="md:hidden divide-y divide-[#DCEAF3]">
-                  {cashClosings.map((cl) => (
-                    <div key={cl.id} className="p-4 space-y-2.5 text-xs">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="font-mono font-semibold text-[#142D4E]">{cl.closingDate}</div>
-                          <div className="text-[#52677D]">{getAccountLabel(cl.cashAccountId)}</div>
-                        </div>
-                        {cl.status === 'submitted' ? (
-                          <button
-                            type="button"
-                            onClick={() => handleApproveClosing(cl)}
-                            className="min-h-[44px] inline-flex items-center gap-1 rounded-md bg-[#1686D9] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] shrink-0"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            <span>{t(lang, 'approveClosing')}</span>
-                          </button>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-medium shrink-0">
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            <span>{formatStatusLabel(cl.status, lang)}</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-3 gap-2 rounded-lg bg-[#F1F8FC] p-2.5">
-                        <div>
-                          <div className="text-[#52677D]">{t(lang, 'expectedCash')}</div>
-                          <div className="font-mono tabular-nums text-[#142D4E]">{formatMoney(cl.expectedCash, cl.currencyCode)}</div>
-                        </div>
-                        <div>
-                          <div className="text-[#52677D]">{t(lang, 'actualCountedCash')}</div>
-                          <div className="font-mono tabular-nums font-semibold text-[#142D4E]">{formatMoney(cl.actualCountedCash, cl.currencyCode)}</div>
-                        </div>
-                        <div>
-                          <div className="text-[#52677D]">{t(lang, 'variance')}</div>
-                          <div className={`font-mono tabular-nums font-bold ${cmpDec(cl.variance, '0') === 0 ? 'text-emerald-700' : 'text-red-700'}`}>
-                            {formatMoney(cl.variance, cl.currencyCode)}
-                          </div>
-                        </div>
-                      </div>
-                      {cl.varianceReason && <div className="text-amber-700">{cl.varianceReason}</div>}
-                    </div>
-                  ))}
-                </div>
 
-                <div className="hidden md:block overflow-x-auto">
-                  <table className="w-full min-w-[600px] text-xs">
-                    <thead className="bg-[#F1F8FC] text-[#52677D] border-b border-[#DCEAF3]">
-                      <tr>
-                        <th className="py-3 px-3 text-start font-medium">{lang === 'ar' ? 'التاريخ / الصندوق' : 'Date / Box'}</th>
-                        <th className="py-3 px-3 text-end font-medium whitespace-nowrap">{t(lang, 'expectedCash')}</th>
-                        <th className="py-3 px-3 text-end font-medium whitespace-nowrap">{t(lang, 'actualCountedCash')}</th>
-                        <th className="py-3 px-3 text-end font-medium whitespace-nowrap">{t(lang, 'variance')}</th>
-                        <th className="py-3 px-3 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#DCEAF3]">
-                      {cashClosings.map((cl) => (
-                        <tr key={cl.id} className="hover:bg-[#F1F8FC]/60">
-                          <td className="py-3 px-3 min-w-[150px]">
-                            <div className="font-mono font-semibold text-[#142D4E]">{cl.closingDate}</div>
-                            <div className="text-[#52677D]">{getAccountLabel(cl.cashAccountId)}</div>
-                            {cl.varianceReason && <div className="text-amber-700 mt-0.5">{cl.varianceReason}</div>}
-                          </td>
-                          <td className="py-3 px-3 text-end font-mono tabular-nums text-[#142D4E] whitespace-nowrap">
-                            {formatMoney(cl.expectedCash, cl.currencyCode)}
-                          </td>
-                          <td className="py-3 px-3 text-end font-mono tabular-nums font-semibold text-[#142D4E] whitespace-nowrap">
-                            {formatMoney(cl.actualCountedCash, cl.currencyCode)}
-                          </td>
-                          <td
-                            className={`py-3 px-3 text-end font-mono tabular-nums font-bold whitespace-nowrap ${
-                              cmpDec(cl.variance, '0') === 0 ? 'text-emerald-700' : 'text-red-700'
-                            }`}
-                          >
-                            {formatMoney(cl.variance, cl.currencyCode)}
-                          </td>
-                          <td className="py-3 px-3 whitespace-nowrap">
-                            {cl.status === 'submitted' ? (
-                              <button
-                                type="button"
-                                onClick={() => handleApproveClosing(cl)}
-                                className="inline-flex items-center gap-1 rounded-md bg-[#1686D9] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0F6EB8] whitespace-nowrap"
-                              >
-                                <CheckCircle2 className="h-3 w-3" />
-                                <span>{t(lang, 'approveClosing')}</span>
-                              </button>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                                <span>{formatStatusLabel(cl.status, lang)}</span>
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            )}
-          </section>
-          )}
         </div>
+      )}
 
-        {/* Right rail: Single/Multi Payment, Cash Shift Closing, Credit Note / Refund, & Expense controls */}
-        <div className="lg:col-span-5 space-y-6">
-          <form onSubmit={handleRecordPayment} className="rounded-xl border border-[#DCEAF3] bg-white p-5 space-y-3">
+      {/* TAB 2: PAYMENTS, ADJUSTMENTS & RECENT RECEIPTS */}
+      {finTab === 'payments' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-6">
+          <form noValidate onSubmit={handleRecordPayment} className="rounded-xl border border-[#DCEAF3] bg-white p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-[#142D4E] flex items-center gap-2">
                 <Banknote className="h-4 w-4 text-[#1686D9]" />
@@ -1043,10 +964,147 @@ export function FinanceFxView({
             </button>
           </form>
 
+
+            </div>
+            {canManageFinance && (
+              <div className="lg:col-span-6">
+          <div className="rounded-xl border border-[#DCEAF3] bg-white p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-[#142D4E]">
+              {lang === 'ar' ? 'إشعار دائن (إيراد) / استرداد نقدي (صندوق)' : 'Credit Note vs Cash Refund'}
+            </h3>
+            <select value={effectiveAdjInvoiceId} onChange={(e) => setAdjInvoiceId(e.target.value)} className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-xs">
+              {invoices.length === 0 ? (
+                <option value="">{lang === 'ar' ? 'لا توجد فواتير' : 'No invoices'}</option>
+              ) : (
+                invoices.map((inv) => (
+                  <option key={inv.id} value={inv.id}>{inv.invoiceNumber} — {getPatientName(inv.patientId)}</option>
+                ))
+              )}
+            </select>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={adjAmount}
+                onChange={(e) => setAdjAmount(e.target.value)}
+                placeholder={lang === 'ar' ? 'المبلغ (0.00)' : 'Amount (0.00)'}
+                className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
+              />
+              <input type="text" value={adjReason} onChange={(e) => setAdjReason(e.target.value)} placeholder={lang === 'ar' ? 'السبب الإلزامي...' : 'Reason...'} className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs" />
+            </div>
+            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handleCreditNote}
+                disabled={busy}
+                className="min-h-[44px] sm:min-h-[38px] rounded-lg border border-[#DCEAF3] bg-white py-2 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC] disabled:opacity-50"
+              >
+                {t(lang, 'creditNote')}
+              </button>
+              <button
+                type="button"
+                onClick={handleRefund}
+                disabled={busy}
+                className="min-h-[44px] sm:min-h-[38px] rounded-lg border border-red-200 bg-red-50 py-2 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+              >
+                {t(lang, 'refundCash')}
+              </button>
+            </div>
+          </div>
+
+
+              </div>
+            )}
+          </div>
+      {/* Recent Payments log */}
+      <section className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+          <h3 className="text-sm font-semibold text-[#142D4E] mb-3">{lang === 'ar' ? 'أحدث المقبوضات' : 'Recent Payments'}</h3>
+          {payments.length === 0 ? (
+            <div className="py-6 text-center text-xs text-[#52677D]">
+              {lang === 'ar' ? 'لا توجد مقبوضات مسجلة بعد.' : 'No payments recorded yet.'}
+            </div>
+          ) : (
+            <div className="divide-y divide-[#DCEAF3] text-xs">
+              {payments.slice(0, 6).map((p) => (
+                <div key={p.id} className="py-2.5 flex items-center justify-between">
+                  <div>
+                    <span className="font-medium text-[#142D4E]">{getPatientName(p.patientId)}</span>
+                    <span className="text-[#52677D] ms-2">{p.referenceNote || formatStatusLabel(p.paymentMethod, lang)}</span>
+                  </div>
+                  <span className="font-mono tabular-nums font-semibold text-emerald-700">
+                    {formatMoney(p.amount, p.currencyCode)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+
+        </div>
+      )}
+
+      {/* TAB 3: CASH BOXES, FX RATE & DAILY SHIFT CLOSING */}
+      {finTab === 'cash' && canManageFinance && (
+        <div className="space-y-6">
+      {/* Cash Accounts & FX Snapshot Strip — strictly hidden when caller lacks finance:fx/reports:view */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {cashAccounts.length === 0 ? (
+          <div className="md:col-span-2 rounded-xl border border-[#DCEAF3] bg-white p-5 text-sm text-[#52677D]">
+            {lang === 'ar' ? 'لا توجد صناديق نقدية مهيأة بعد.' : 'No cash accounts configured yet.'}
+          </div>
+        ) : (
+          cashAccounts.map((acc) => (
+            <div key={acc.id} className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+              <div className="text-xs text-[#52677D]">
+                {acc.currencyCode} · {formatStatusLabel(acc.accountType, lang)}
+              </div>
+              <div className="mt-1 text-sm font-semibold text-[#142D4E]">{lang === 'ar' ? acc.nameAr : acc.name}</div>
+              <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#142D4E]">
+                {acc.currentBalance === null ? '—' : formatMoney(acc.currentBalance, acc.currencyCode)}
+              </div>
+            </div>
+          ))
+        )}
+
+        <div className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-[#142D4E]">{t(lang, 'updateFx')}</span>
+            <span className="text-xs font-mono text-[#1686D9]">
+              {activeUsdSypRate ? `1 USD = ${formatFxRateDisplay(activeUsdSypRate)} SYP` : lang === 'ar' ? 'غير محدد' : 'Not set'}
+            </span>
+          </div>
+          <div className="mt-3 flex flex-col min-[430px]:flex-row gap-2">
+            <input
+              type="text"
+              inputMode="decimal"
+              value={sypPerUsd}
+              onChange={(e) => setSypPerUsd(e.target.value)}
+              placeholder={activeUsdSypRate ? formatFxRateDisplay(activeUsdSypRate) : (lang === 'ar' ? 'السعر الجديد (SYP/USD)' : 'New SYP per USD')}
+              className="flex-1 min-w-0 rounded-lg border border-[#DCEAF3] px-3 py-1.5 text-sm font-mono tabular-nums"
+            />
+            <button
+              type="button"
+              onClick={handleUpdateFx}
+              disabled={!fxInputPositive}
+              className="min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#142D4E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0D213B] disabled:opacity-50 shrink-0"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>{t(lang, 'save')}</span>
+            </button>
+          </div>
+          <p className="mt-2 text-[11px] text-[#52677D] flex items-start gap-1">
+            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#1686D9]" />
+            <span>{t(lang, 'fxImmutabilityNote')}</span>
+          </p>
+        </div>
+      </div>
+
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-5">
           {/* Daily Cash Shift Closing Submission */}
-          {canManageFinance && (
-          <>
-          <form onSubmit={handleSubmitClosing} className="rounded-xl border border-[#BFE3F8] bg-white p-5 space-y-3">
+          
+          <form noValidate onSubmit={handleSubmitClosing} className="rounded-xl border border-[#BFE3F8] bg-white p-5 space-y-3">
             <h3 className="text-sm font-semibold text-[#142D4E] flex items-center gap-2">
               <ClipboardList className="h-4 w-4 text-[#1686D9]" />
               <span>{t(lang, 'cashShiftClosing')}</span>
@@ -1103,57 +1161,143 @@ export function FinanceFxView({
 
             <button
               type="submit"
-              disabled={busy || !effectiveCloseAccountId || !actualCountedCash.trim() || (hasNonZeroVariance && !varianceReason.trim())}
+              disabled={busy}
               className="w-full rounded-lg bg-[#142D4E] py-2 text-xs font-semibold text-white hover:bg-[#0D213B] disabled:opacity-50"
             >
               {t(lang, 'submitClosing')}
             </button>
           </form>
 
-          <div className="rounded-xl border border-[#DCEAF3] bg-white p-5 space-y-3">
-            <h3 className="text-sm font-semibold text-[#142D4E]">
-              {lang === 'ar' ? 'إشعار دائن (إيراد) / استرداد نقدي (صندوق)' : 'Credit Note vs Cash Refund'}
-            </h3>
-            <select value={effectiveAdjInvoiceId} onChange={(e) => setAdjInvoiceId(e.target.value)} className="w-full rounded-lg border border-[#DCEAF3] px-3 py-2 text-xs">
-              {invoices.length === 0 ? (
-                <option value="">{lang === 'ar' ? 'لا توجد فواتير' : 'No invoices'}</option>
-              ) : (
-                invoices.map((inv) => (
-                  <option key={inv.id} value={inv.id}>{inv.invoiceNumber} — {getPatientName(inv.patientId)}</option>
-                ))
-              )}
-            </select>
-            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={adjAmount}
-                onChange={(e) => setAdjAmount(e.target.value)}
-                placeholder={lang === 'ar' ? 'المبلغ (0.00)' : 'Amount (0.00)'}
-                className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs font-mono"
-              />
-              <input type="text" value={adjReason} onChange={(e) => setAdjReason(e.target.value)} placeholder={lang === 'ar' ? 'السبب الإلزامي...' : 'Reason...'} className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs" />
+
             </div>
-            <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={handleCreditNote}
-                disabled={busy || !effectiveAdjInvoiceId || !adjAmount.trim() || !adjReason.trim()}
-                className="min-h-[44px] sm:min-h-[38px] rounded-lg border border-[#DCEAF3] bg-white py-2 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC] disabled:opacity-50"
-              >
-                {t(lang, 'creditNote')}
-              </button>
-              <button
-                type="button"
-                onClick={handleRefund}
-                disabled={busy || !effectiveAdjInvoiceId || !effectivePayCashAccountId || !adjAmount.trim() || !adjReason.trim()}
-                className="min-h-[44px] sm:min-h-[38px] rounded-lg border border-red-200 bg-red-50 py-2 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
-              >
-                {t(lang, 'refundCash')}
-              </button>
+            <div className="lg:col-span-7">
+          {/* Daily Cash Shift Closing History */}
+          {canManageFinance && (
+          <section className="rounded-xl border border-[#DCEAF3] bg-white overflow-hidden">
+            <div className="px-4 sm:px-6 py-4 border-b border-[#DCEAF3] flex items-center gap-2">
+              <ClipboardList className="h-4 w-4 text-[#1686D9]" />
+              <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'closingHistory')}</h2>
+            </div>
+            {cashClosings.length === 0 ? (
+              <div className="p-8 text-center text-sm text-[#52677D]">
+                {lang === 'ar' ? 'لا توجد إغلاقات وردية مسجلة بعد.' : 'No shift closings recorded yet.'}
+              </div>
+            ) : (
+              <>
+                <div className="md:hidden divide-y divide-[#DCEAF3]">
+                  {cashClosings.map((cl) => (
+                    <div key={cl.id} className="p-4 space-y-2.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono font-semibold text-[#142D4E]">{cl.closingDate}</div>
+                          <div className="text-[#52677D]">{getAccountLabel(cl.cashAccountId)}</div>
+                        </div>
+                        {cl.status === 'submitted' ? (
+                          <button
+                            type="button"
+                            onClick={() => handleApproveClosing(cl)}
+                            className="min-h-[44px] inline-flex items-center gap-1 rounded-md bg-[#1686D9] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0F6EB8] shrink-0"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{t(lang, 'approveClosing')}</span>
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-medium shrink-0">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{formatStatusLabel(cl.status, lang)}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 rounded-lg bg-[#F1F8FC] p-2.5">
+                        <div>
+                          <div className="text-[#52677D]">{t(lang, 'expectedCash')}</div>
+                          <div className="font-mono tabular-nums text-[#142D4E]">{formatMoney(cl.expectedCash, cl.currencyCode)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[#52677D]">{t(lang, 'actualCountedCash')}</div>
+                          <div className="font-mono tabular-nums font-semibold text-[#142D4E]">{formatMoney(cl.actualCountedCash, cl.currencyCode)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[#52677D]">{t(lang, 'variance')}</div>
+                          <div className={`font-mono tabular-nums font-bold ${cmpDec(cl.variance, '0') === 0 ? 'text-emerald-700' : 'text-red-700'}`}>
+                            {formatMoney(cl.variance, cl.currencyCode)}
+                          </div>
+                        </div>
+                      </div>
+                      {cl.varianceReason && <div className="text-amber-700">{cl.varianceReason}</div>}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full min-w-[600px] text-xs">
+                    <thead className="bg-[#F1F8FC] text-[#52677D] border-b border-[#DCEAF3]">
+                      <tr>
+                        <th className="py-3 px-3 text-start font-medium">{lang === 'ar' ? 'التاريخ / الصندوق' : 'Date / Box'}</th>
+                        <th className="py-3 px-3 text-end font-medium whitespace-nowrap">{t(lang, 'expectedCash')}</th>
+                        <th className="py-3 px-3 text-end font-medium whitespace-nowrap">{t(lang, 'actualCountedCash')}</th>
+                        <th className="py-3 px-3 text-end font-medium whitespace-nowrap">{t(lang, 'variance')}</th>
+                        <th className="py-3 px-3 text-start font-medium whitespace-nowrap">{lang === 'ar' ? 'الحالة' : 'Status'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#DCEAF3]">
+                      {cashClosings.map((cl) => (
+                        <tr key={cl.id} className="hover:bg-[#F1F8FC]/60">
+                          <td className="py-3 px-3 min-w-[150px]">
+                            <div className="font-mono font-semibold text-[#142D4E]">{cl.closingDate}</div>
+                            <div className="text-[#52677D]">{getAccountLabel(cl.cashAccountId)}</div>
+                            {cl.varianceReason && <div className="text-amber-700 mt-0.5">{cl.varianceReason}</div>}
+                          </td>
+                          <td className="py-3 px-3 text-end font-mono tabular-nums text-[#142D4E] whitespace-nowrap">
+                            {formatMoney(cl.expectedCash, cl.currencyCode)}
+                          </td>
+                          <td className="py-3 px-3 text-end font-mono tabular-nums font-semibold text-[#142D4E] whitespace-nowrap">
+                            {formatMoney(cl.actualCountedCash, cl.currencyCode)}
+                          </td>
+                          <td
+                            className={`py-3 px-3 text-end font-mono tabular-nums font-bold whitespace-nowrap ${
+                              cmpDec(cl.variance, '0') === 0 ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {formatMoney(cl.variance, cl.currencyCode)}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            {cl.status === 'submitted' ? (
+                              <button
+                                type="button"
+                                onClick={() => handleApproveClosing(cl)}
+                                className="inline-flex items-center gap-1 rounded-md bg-[#1686D9] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#0F6EB8] whitespace-nowrap"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                <span>{t(lang, 'approveClosing')}</span>
+                              </button>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                <span>{formatStatusLabel(cl.status, lang)}</span>
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </section>
+          )}
+
             </div>
           </div>
+        </div>
+      )}
 
-          <form onSubmit={handleExpense} className="rounded-xl border border-[#DCEAF3] bg-white p-5 space-y-3">
+      {/* TAB 4: EXPENSES */}
+      {finTab === 'expenses' && canManageFinance && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-5">
+          <form noValidate onSubmit={handleExpense} className="rounded-xl border border-[#DCEAF3] bg-white p-5 space-y-3">
             <h3 className="text-sm font-semibold text-[#142D4E]">{t(lang, 'addExpense')}</h3>
             <div className="grid grid-cols-1 min-[430px]:grid-cols-2 gap-2">
               <select value={expCategory} onChange={(e) => setExpCategory(e.target.value)} className="w-full min-w-0 rounded-lg border border-[#DCEAF3] px-2.5 py-2 text-xs">
@@ -1174,44 +1318,16 @@ export function FinanceFxView({
             </div>
             <button
               type="submit"
-              disabled={busy || !effectiveExpAccountId || !expDesc.trim() || !expAmount.trim()}
+              disabled={busy}
               className="w-full rounded-lg bg-[#142D4E] py-2 text-xs font-semibold text-white hover:bg-[#0D213B] disabled:opacity-50"
             >
               {t(lang, 'addExpense')}
             </button>
           </form>
-          </>
-          )}
-        </div>
-      </div>
 
-      {/* Recent Payments & Expenses log */}
-      <div className={`grid grid-cols-1 ${canManageFinance ? 'lg:grid-cols-2' : ''} gap-6`}>
-        <section className="rounded-xl border border-[#DCEAF3] bg-white p-5">
-          <h3 className="text-sm font-semibold text-[#142D4E] mb-3">{lang === 'ar' ? 'أحدث المقبوضات' : 'Recent Payments'}</h3>
-          {payments.length === 0 ? (
-            <div className="py-6 text-center text-xs text-[#52677D]">
-              {lang === 'ar' ? 'لا توجد مقبوضات مسجلة بعد.' : 'No payments recorded yet.'}
-            </div>
-          ) : (
-            <div className="divide-y divide-[#DCEAF3] text-xs">
-              {payments.slice(0, 6).map((p) => (
-                <div key={p.id} className="py-2.5 flex items-center justify-between">
-                  <div>
-                    <span className="font-medium text-[#142D4E]">{getPatientName(p.patientId)}</span>
-                    <span className="text-[#52677D] ms-2">{p.referenceNote || formatStatusLabel(p.paymentMethod, lang)}</span>
-                  </div>
-                  <span className="font-mono tabular-nums font-semibold text-emerald-700">
-                    {formatMoney(p.amount, p.currencyCode)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {canManageFinance && (
-        <section className="rounded-xl border border-[#DCEAF3] bg-white p-5">
+          </div>
+          <div className="lg:col-span-7">
+<section className="rounded-xl border border-[#DCEAF3] bg-white p-5">
           <h3 className="text-sm font-semibold text-[#142D4E] mb-3">{lang === 'ar' ? 'أحدث المصروفات' : 'Recent Expenses'}</h3>
           {expenses.length === 0 ? (
             <div className="py-6 text-center text-xs text-[#52677D]">
@@ -1236,8 +1352,10 @@ export function FinanceFxView({
             </div>
           )}
         </section>
-        )}
-      </div>
+
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={Boolean(confirmAction)}

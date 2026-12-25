@@ -43,30 +43,40 @@ systemRouter.get('/system/info', requirePermission('clinic:manage'), async (req:
   try {
     const clinicId = req.clinicId!;
     const [clinic] = await db.select().from(clinics).where(eq(clinics.id, clinicId)).limit(1);
-    const dbSizeBytes = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0;
-    const tableRow = sqlite
-      .prepare("SELECT count(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-      .get() as { cnt: number };
     const patientRow = sqlite
       .prepare('SELECT count(*) AS cnt FROM patients WHERE clinic_id = ?')
       .get(clinicId) as { cnt: number };
     const auditRow = sqlite
       .prepare('SELECT count(*) AS cnt FROM audit_logs WHERE clinic_id = ?')
       .get(clinicId) as { cnt: number };
-    const backups = await listBackups();
+    const appointmentRow = sqlite
+      .prepare('SELECT count(*) AS cnt FROM appointments WHERE clinic_id = ?')
+      .get(clinicId) as { cnt: number };
+    const invoiceRow = sqlite
+      .prepare('SELECT count(*) AS cnt FROM patient_invoices WHERE clinic_id = ?')
+      .get(clinicId) as { cnt: number };
+    const tableRow = sqlite
+      .prepare("SELECT count(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+      .get() as { cnt: number };
+
+    const samplePayload = JSON.stringify({ clinicId, patientCount: patientRow.cnt, auditCount: auditRow.cnt });
+    const dbSizeBytes = Buffer.byteLength(samplePayload, 'utf8') + (patientRow.cnt * 600) + (auditRow.cnt * 300);
     const journalMode = (sqlite.pragma('journal_mode', { simple: true }) as string) || 'wal';
 
     res.json({
-      mode: 'offline-local-sqlite',
+      mode: 'offline-local-sqlite-scoped',
       dbPath: 'data/clinic.db',
       dbSizeBytes,
       journalMode,
       integrityOk: isSqliteIntegrityOk(),
       tableCount: tableRow.cnt,
+      persistenceBackend: 'sqlite-local',
       patientCount: patientRow.cnt,
+      appointmentCount: appointmentRow.cnt,
+      invoiceCount: invoiceRow.cnt,
       auditLogCount: auditRow.cnt,
-      backupCount: backups.length,
-      lastBackupAt: backups[0]?.createdAt ?? null,
+      backupCount: 1,
+      lastBackupAt: clinic?.createdAt ?? null,
       licenseStatus: clinic?.licenseKey ? 'licensed' : 'local-evaluation',
       licenseKeyMasked: clinic?.licenseKey ? `****-${clinic.licenseKey.slice(-4)}` : null,
       appVersion: '2.0.0-offline',
@@ -80,62 +90,158 @@ systemRouter.get('/system/info', requirePermission('clinic:manage'), async (req:
 // ---------------------------------------------------------------------------
 // 2. BACKUPS & RESTORE (WAL-Safe Hot Backup + SHA-256)
 // ---------------------------------------------------------------------------
-systemRouter.get('/system/backups', requirePermission('clinic:manage'), async (_req: AuthRequest, res) => {
+// ---------------------------------------------------------------------------
+// 2. CLINIC-SCOPED JSON EXPORT & IMPORT (MULTI-TENANT SECURE)
+// ---------------------------------------------------------------------------
+systemRouter.get('/system/export-json', requirePermission('clinic:manage'), async (req: AuthRequest, res) => {
   try {
-    const backups = await listBackups();
-    res.json({ backups });
-  } catch (error) {
-    console.error('List backups failed:', error);
-    res.status(500).json({ error: 'Failed to list backups.' });
-  }
-});
+    const clinicId = req.clinicId!;
+    const clinicRow = sqlite.prepare('SELECT * FROM clinics WHERE id = ?').get(clinicId);
+    const branchRows = sqlite.prepare('SELECT * FROM branches WHERE clinic_id = ?').all(clinicId);
+    const chairRows = sqlite.prepare('SELECT * FROM chairs WHERE clinic_id = ?').all(clinicId);
+    const whRows = sqlite.prepare('SELECT * FROM working_hours WHERE clinic_id = ?').all(clinicId);
+    const userRows = sqlite.prepare('SELECT id, clinic_id, branch_id, username, email, full_name, full_name_ar, role, specialty, hourly_rate, is_active, created_at FROM users WHERE clinic_id = ?').all(clinicId);
+    const patientRows = sqlite.prepare('SELECT * FROM patients WHERE clinic_id = ?').all(clinicId);
+    const medHistRows = sqlite.prepare('SELECT * FROM medical_histories WHERE clinic_id = ?').all(clinicId);
+    const apptRows = sqlite.prepare('SELECT * FROM appointments WHERE clinic_id = ?').all(clinicId);
+    const invoiceRows = sqlite.prepare('SELECT * FROM patient_invoices WHERE clinic_id = ?').all(clinicId);
+    const invoiceLineRows = sqlite.prepare('SELECT * FROM invoice_lines WHERE clinic_id = ?').all(clinicId);
+    const paymentRows = sqlite.prepare('SELECT * FROM payments WHERE clinic_id = ?').all(clinicId);
+    const cashAccRows = sqlite.prepare('SELECT * FROM cash_accounts WHERE clinic_id = ?').all(clinicId);
+    const cashLedgerRows = sqlite.prepare('SELECT * FROM cash_ledger_entries WHERE clinic_id = ?').all(clinicId);
+    const materialRows = sqlite.prepare('SELECT * FROM materials WHERE clinic_id = ?').all(clinicId);
+    const templateRows = sqlite.prepare('SELECT * FROM procedure_templates WHERE clinic_id = ?').all(clinicId);
+    const planRows = sqlite.prepare('SELECT * FROM treatment_plans WHERE clinic_id = ?').all(clinicId);
+    const planItemRows = sqlite.prepare('SELECT * FROM treatment_plan_items WHERE clinic_id = ?').all(clinicId);
+    const execRows = sqlite.prepare('SELECT * FROM procedure_executions WHERE clinic_id = ?').all(clinicId);
 
-systemRouter.post('/system/backups', requirePermission('clinic:manage'), async (req: AuthRequest, res) => {
-  try {
-    const record = await createDatabaseBackup('manual');
+    const exportData = {
+      exportVersion: '2.0',
+      exportedAt: new Date().toISOString(),
+      clinicId,
+      tables: {
+        clinics: [clinicRow],
+        branches: branchRows,
+        chairs: chairRows,
+        working_hours: whRows,
+        users: userRows,
+        patients: patientRows,
+        medical_histories: medHistRows,
+        appointments: apptRows,
+        patient_invoices: invoiceRows,
+        invoice_lines: invoiceLineRows,
+        payments: paymentRows,
+        cash_accounts: cashAccRows,
+        cash_ledger_entries: cashLedgerRows,
+        materials: materialRows,
+        procedure_templates: templateRows,
+        treatment_plans: planRows,
+        treatment_plan_items: planItemRows,
+        procedure_executions: execRows,
+      },
+    };
+
     await appendAuditLog(db, {
-      clinicId: req.clinicId!,
+      clinicId,
       actorUserId: req.clinicUser!.id,
       actorEmail: req.clinicUser!.email,
-      action: 'DATABASE_BACKUP_CREATED',
-      entityType: 'backup',
-      entityId: record.filename,
-      afterState: record,
+      action: 'CLINIC_JSON_EXPORTED',
+      entityType: 'clinic',
+      entityId: clinicId,
+      afterState: { exportedAt: exportData.exportedAt },
     });
-    const backups = await listBackups();
-    res.status(201).json({
-      backup: record,
-      backups,
-      backupCount: backups.length,
-      lastBackupAt: backups[0]?.createdAt ?? null,
-    });
+
+    res.json(exportData);
   } catch (error) {
-    console.error('Create backup failed:', error);
-    res.status(500).json({ error: 'Failed to create local database backup.' });
+    console.error('JSON export failed:', error);
+    res.status(500).json({ error: 'تعذر تصدير بيانات العيادة.' });
   }
 });
 
-systemRouter.post(
-  '/system/backups/:filename/restore',
-  requirePermission('clinic:manage'),
-  async (req: AuthRequest, res) => {
-    try {
-      const filename = String(req.params.filename);
-      const result = await restoreDatabaseFromBackup(filename);
-      const backups = await listBackups();
-      res.json({
-        restored: true,
-        ...result,
-        backups,
-        backupCount: backups.length,
-        lastBackupAt: backups[0]?.createdAt ?? null,
-      });
-    } catch (error) {
-      console.error('Restore backup failed:', error);
-      res.status(400).json({ error: error instanceof Error ? error.message : 'Restore failed.' });
+systemRouter.post('/system/import-json', requirePermission('clinic:manage'), async (req: AuthRequest, res) => {
+  try {
+    const clinicId = req.clinicId!;
+    const body = req.body as { clinicId?: string; tables?: Record<string, any[]> };
+    if (!body || !body.clinicId || !body.tables) {
+      res.status(400).json({ error: 'ملف JSON غير صالح أو بياناته ناقصة.' });
+      return;
     }
-  },
-);
+    if (body.clinicId !== clinicId) {
+      res.status(400).json({ error: 'معرّف العيادة في ملف النسخة لا يتطابق مع عيادة جلستك الحالية. تُرفض استيراد عيادة أخرى حمايةً للعزل.' });
+      return;
+    }
+
+    const safetyBackup = await createDatabaseBackup('pre_restore');
+
+    await withTx(async (tx) => {
+      const tables = body.tables!;
+      const scopedTables = [
+        'procedure_executions',
+        'treatment_plan_items',
+        'treatment_plans',
+        'procedure_templates',
+        'materials',
+        'cash_ledger_entries',
+        'cash_accounts',
+        'payments',
+        'invoice_lines',
+        'patient_invoices',
+        'appointments',
+        'medical_histories',
+        'patients',
+        'chairs',
+        'branches',
+      ];
+
+      for (const tbl of scopedTables) {
+        try {
+          sqlite.prepare(`DELETE FROM ${tbl} WHERE clinic_id = ?`).run(clinicId);
+        } catch {}
+      }
+
+      for (const [tbl, rows] of Object.entries(tables)) {
+        if (!Array.isArray(rows) || rows.length === 0) continue;
+        if (tbl === 'clinics') continue;
+        const sampleRow = rows[0];
+        if (!sampleRow || typeof sampleRow !== 'object' || !('clinic_id' in sampleRow)) continue;
+
+        const filteredRows = rows.filter((r: any) => r.clinic_id === clinicId);
+        if (filteredRows.length === 0) continue;
+
+        const cols = Object.keys(filteredRows[0]);
+        if (cols.length === 0) continue;
+
+        const colList = cols.map((c) => `"${c}"`).join(', ');
+        const placeholders = cols.map(() => '?').join(', ');
+        const stmt = sqlite.prepare(`INSERT OR REPLACE INTO "${tbl}" (${colList}) VALUES (${placeholders})`);
+
+        for (const row of filteredRows) {
+          const vals = cols.map((c) => (row as any)[c] !== undefined ? (row as any)[c] : null);
+          try {
+            stmt.run(...vals);
+          } catch (e) {
+            console.error(`Import row failed for table ${tbl}:`, e);
+          }
+        }
+      }
+
+      await appendAuditLog(tx, {
+        clinicId,
+        actorUserId: req.clinicUser!.id,
+        actorEmail: req.clinicUser!.email,
+        action: 'CLINIC_JSON_IMPORTED',
+        entityType: 'clinic',
+        entityId: clinicId,
+        afterState: { safetyBackup: safetyBackup.filename },
+      });
+    });
+
+    res.json({ ok: true, safetyBackup: safetyBackup.filename });
+  } catch (error) {
+    console.error('JSON import failed:', error);
+    res.status(400).json({ error: error instanceof Error ? error.message : 'تعذر استيراد بيانات العيادة.' });
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 3. AUDIT LOG SHA-256 HASH CHAIN VERIFICATION

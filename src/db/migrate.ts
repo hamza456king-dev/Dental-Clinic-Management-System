@@ -982,6 +982,9 @@ export function runMigrations(): void {
   if (!patientCols.some((c) => c.name === 'is_sample')) {
     sqlite.exec(`ALTER TABLE patients ADD COLUMN is_sample INTEGER NOT NULL DEFAULT 0;`);
   }
+  if (!patientCols.some((c) => c.name === 'date_of_birth')) {
+    sqlite.exec(`ALTER TABLE patients ADD COLUMN date_of_birth TEXT;`);
+  }
   if (!patientCols.some((c) => c.name === 'archived_at')) {
     sqlite.exec(`ALTER TABLE patients ADD COLUMN archived_at TEXT;`);
   }
@@ -1113,6 +1116,16 @@ export function runMigrations(): void {
       clinic_id TEXT NOT NULL REFERENCES clinics(id),
       claimed_by_email TEXT NOT NULL,
       consumed_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id TEXT PRIMARY KEY NOT NULL,
+      clinic_id TEXT NOT NULL REFERENCES clinics(id),
+      user_id TEXT NOT NULL REFERENCES users(id),
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
     );
   `);
 

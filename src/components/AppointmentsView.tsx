@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { BellRing, CalendarPlus, RefreshCw, Stethoscope, AlertCircle } from 'lucide-react';
+import { BellRing, Calendar, CalendarDays, CalendarPlus, ChevronLeft, ChevronRight, List, RefreshCw, Stethoscope, AlertCircle } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import type { Appointment, Branch, Chair, Lang, NotificationJob, Patient, StaffUser } from '../types/clinic.ts';
 import { t } from '../i18n/translations.ts';
@@ -16,6 +16,8 @@ interface AppointmentsViewProps {
   branches: Branch[];
   notificationJobs: NotificationJob[];
   onRefresh: () => Promise<void>;
+  initialViewMode?: 'list' | 'day' | 'week';
+  onViewModeChange?: (mode: 'list' | 'day' | 'week') => void;
   onOpenClinicalForPatient: (patientId: string) => void;
 }
 
@@ -28,10 +30,20 @@ export function AppointmentsView({
   branches,
   notificationJobs,
   onRefresh,
+  initialViewMode = 'list',
+  onViewModeChange,
   onOpenClinicalForPatient,
 }: AppointmentsViewProps) {
   const dentists = staff.filter((s) => s.isActive && (s.role === 'dentist' || s.role === 'clinic_admin'));
   const [filterStatus, setFilterStatus] = useState<string>('all');
+  const [viewMode, setViewMode] = useState<'list' | 'day' | 'week'>(initialViewMode);
+  const [calendarAnchorDate, setCalendarAnchorDate] = useState<string>(getLocalTodayDateStr());
+  const [reasonError, setReasonError] = useState<string | null>(null);
+
+  const setMode = (next: 'list' | 'day' | 'week') => {
+    setViewMode(next);
+    onViewModeChange?.(next);
+  };
   const [patientId, setPatientId] = useState('');
   const [dentistId, setDentistId] = useState('');
   const [chairId, setChairId] = useState('');
@@ -55,7 +67,18 @@ export function AppointmentsView({
     if (inFlightRef.current) return;
     setErrorMsg(null);
     setPastWarning(null);
-    if (!effectivePatientId || !effectiveDentistId || !effectiveChairId || !reason.trim()) {
+    setReasonError(null);
+    if (!effectivePatientId || !effectiveDentistId || !effectiveChairId) {
+      setErrorMsg(lang === 'ar' ? 'يرجى اختيار المريض والطبيب والكرسي.' : 'Please select patient, dentist, and chair.');
+      return;
+    }
+    if (!dateStr || !timeStr) {
+      setErrorMsg(lang === 'ar' ? 'يرجى تحديد تاريخ ووقت الموعد.' : 'Please choose appointment date and time.');
+      return;
+    }
+    if (!reason.trim()) {
+      const msg = lang === 'ar' ? 'سبب الزيارة مطلوب.' : 'Visit reason is required.';
+      setReasonError(msg);
       setErrorMsg(lang === 'ar' ? 'يرجى تعبئة كافة الحقول المطلوبة.' : 'Please fill all required fields.');
       return;
     }
@@ -180,7 +203,7 @@ export function AppointmentsView({
           <h2 className="text-base font-semibold text-[#142D4E]">{t(lang, 'bookAppointment')}</h2>
         </div>
 
-        <form onSubmit={handleBook} className="space-y-4">
+        <form noValidate onSubmit={handleBook} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">{t(lang, 'patient')}</label>
             <select
@@ -274,7 +297,11 @@ export function AppointmentsView({
             <input
               type="text"
               value={reason}
-              onChange={(e) => setReason(e.target.value)}
+              aria-invalid={Boolean(reasonError)}
+              onChange={(e) => {
+                setReason(e.target.value);
+                if (reasonError) setReasonError(null);
+              }}
               placeholder={lang === 'ar' ? 'مثال: معالجة لبية أو حشوة سن 16' : 'e.g. Composite filling tooth #16'}
               className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
             />
@@ -326,9 +353,37 @@ export function AppointmentsView({
       {/* Appointments schedule list */}
       <section className="lg:col-span-2 rounded-xl border border-[#DCEAF3] bg-white overflow-hidden min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-4 border-b border-[#DCEAF3]">
-          <h2 className="text-base font-semibold text-[#142D4E]">
-            {lang === 'ar' ? 'جدول المواعيد وكشف التعارضات' : 'Clinic Schedule & Conflict Control'}
-          </h2>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-base font-semibold text-[#142D4E]">
+              {lang === 'ar' ? 'جدول المواعيد وكشف التعارضات' : 'Clinic Schedule & Conflict Control'}
+            </h2>
+            <div className="inline-flex items-center gap-0.5 rounded-lg border border-[#DCEAF3] bg-[#F1F8FC] p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setMode('list')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${viewMode === 'list' ? 'bg-white text-[#1686D9] shadow-sm' : 'text-[#52677D] hover:text-[#142D4E]'}`}
+              >
+                <List className="h-3.5 w-3.5" />
+                <span>{lang === 'ar' ? 'قائمة' : 'List'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('day')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${viewMode === 'day' ? 'bg-white text-[#1686D9] shadow-sm' : 'text-[#52677D] hover:text-[#142D4E]'}`}
+              >
+                <Calendar className="h-3.5 w-3.5" />
+                <span>{lang === 'ar' ? 'يوم' : 'Day'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('week')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${viewMode === 'week' ? 'bg-white text-[#1686D9] shadow-sm' : 'text-[#52677D] hover:text-[#142D4E]'}`}
+              >
+                <CalendarDays className="h-3.5 w-3.5" />
+                <span>{lang === 'ar' ? 'أسبوع' : 'Week'}</span>
+              </button>
+            </div>
+          </div>
           <div className="w-full sm:w-auto max-w-full overflow-x-auto flex items-center gap-1 p-1 bg-[#F1F8FC] rounded-lg border border-[#DCEAF3]">
             {['all', 'scheduled', 'arrived', 'in_chair', 'completed'].map((st) => (
               <button
@@ -345,7 +400,150 @@ export function AppointmentsView({
           </div>
         </div>
 
-        {filtered.length === 0 ? (
+        {viewMode !== 'list' ? (() => {
+          const pad2 = (n: number) => String(n).padStart(2, '0');
+          const toDateKey = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+          const anchor = new Date(`${calendarAnchorDate}T12:00:00`);
+          const shiftDays = (delta: number) => {
+            const next = new Date(anchor);
+            next.setDate(next.getDate() + delta);
+            setCalendarAnchorDate(toDateKey(next));
+          };
+          const days: Date[] = [];
+          if (viewMode === 'day') {
+            days.push(new Date(anchor));
+          } else {
+            const startOfWeek = new Date(anchor);
+            startOfWeek.setDate(anchor.getDate() - anchor.getDay());
+            for (let i = 0; i < 7; i++) {
+              const d = new Date(startOfWeek);
+              d.setDate(startOfWeek.getDate() + i);
+              days.push(d);
+            }
+          }
+          const hours = [9, 10, 11, 12, 13, 14, 15, 16, 17];
+          const apptsByDayHour = (dayKey: string, hour: number) =>
+            filtered.filter((a) => {
+              const st = new Date(a.startTime);
+              if (Number.isNaN(st.getTime())) return false;
+              return toDateKey(st) === dayKey && st.getHours() === hour;
+            });
+          const statusBg: Record<string, string> = {
+            scheduled: 'border-sky-300 bg-sky-50 text-sky-900',
+            confirmed: 'border-blue-300 bg-blue-50 text-blue-900',
+            arrived: 'border-amber-300 bg-amber-50 text-amber-900',
+            in_chair: 'border-violet-300 bg-violet-50 text-violet-900',
+            completed: 'border-emerald-300 bg-emerald-50 text-emerald-900',
+            cancelled: 'border-slate-300 bg-slate-100 text-slate-600 line-through',
+            no_show: 'border-rose-300 bg-rose-50 text-rose-800',
+          };
+          const dayLabel = (d: Date) =>
+            new Intl.DateTimeFormat(lang === 'ar' ? 'ar' : 'en-US', { weekday: 'short', day: 'numeric', month: 'short' }).format(d);
+
+          return (
+            <div className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => shiftDays(viewMode === 'day' ? -1 : -7)}
+                    className="rounded-lg border border-[#DCEAF3] bg-white p-1.5 text-[#142D4E] hover:bg-[#F1F8FC]"
+                    aria-label={lang === 'ar' ? 'السابق' : 'Previous'}
+                  >
+                    {lang === 'ar' ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCalendarAnchorDate(getLocalTodayDateStr())}
+                    className="rounded-lg border border-[#DCEAF3] bg-white px-3 py-1 text-xs font-semibold text-[#142D4E] hover:bg-[#F1F8FC]"
+                  >
+                    {lang === 'ar' ? 'اليوم' : 'Today'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => shiftDays(viewMode === 'day' ? 1 : 7)}
+                    className="rounded-lg border border-[#DCEAF3] bg-white p-1.5 text-[#142D4E] hover:bg-[#F1F8FC]"
+                    aria-label={lang === 'ar' ? 'التالي' : 'Next'}
+                  >
+                    {lang === 'ar' ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                  </button>
+                </div>
+                <div className="text-xs font-semibold text-[#142D4E]">
+                  {viewMode === 'day'
+                    ? dayLabel(days[0])
+                    : `${dayLabel(days[0])} — ${dayLabel(days[days.length - 1])}`}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-[#DCEAF3]">
+                <table className={`w-full border-collapse text-xs ${viewMode === 'week' ? 'min-w-[760px]' : ''}`}>
+                  <thead className="bg-[#F1F8FC]">
+                    <tr>
+                      <th className="w-16 border-b border-e border-[#DCEAF3] px-2 py-2 text-center font-mono text-[11px] text-[#52677D]">
+                        {lang === 'ar' ? 'الوقت' : 'Time'}
+                      </th>
+                      {days.map((d) => {
+                        const dk = toDateKey(d);
+                        const isToday = dk === getLocalTodayDateStr();
+                        return (
+                          <th
+                            key={dk}
+                            className={`border-b border-e last:border-e-0 border-[#DCEAF3] px-2 py-2 text-center font-semibold ${
+                              isToday ? 'bg-[#EBF6FD] text-[#1686D9]' : 'text-[#142D4E]'
+                            }`}
+                          >
+                            {dayLabel(d)}
+                          </th>
+                        );
+                      })}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {hours.map((hr) => (
+                      <tr key={hr} className="border-b last:border-b-0 border-[#DCEAF3]">
+                        <td className="border-e border-[#DCEAF3] bg-[#F8FBFD] px-2 py-2 text-center font-mono text-[11px] text-[#52677D] tabular-nums align-top">
+                          {`${pad2(hr)}:00`}
+                        </td>
+                        {days.map((d) => {
+                          const dk = toDateKey(d);
+                          const items = apptsByDayHour(dk, hr);
+                          return (
+                            <td
+                              key={`${dk}-${hr}`}
+                              className="border-e last:border-e-0 border-[#DCEAF3] p-1 align-top min-h-[44px]"
+                            >
+                              <div className="space-y-1">
+                                {items.map((appt) => {
+                                  const st = new Date(appt.startTime);
+                                  const timeLbl = `${pad2(st.getHours())}:${pad2(st.getMinutes())}`;
+                                  return (
+                                    <button
+                                      key={appt.id}
+                                      type="button"
+                                      onClick={() => handleConvertEncounter(appt)}
+                                      className={`w-full rounded-md border px-2 py-1 text-start transition hover:brightness-95 ${statusBg[appt.status] || statusBg.scheduled}`}
+                                    >
+                                      <div className="flex items-center justify-between gap-1 font-mono text-[10px] font-semibold">
+                                        <span>{timeLbl}</span>
+                                        <span>{getChairCode(appt.chairId)}</span>
+                                      </div>
+                                      <div className="truncate font-semibold text-[11px]">{getPatientName(appt.patientId)}</div>
+                                      <div className="truncate text-[10px] opacity-80">{appt.reason}</div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })() : filtered.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500">
             {lang === 'ar' ? 'لا توجد مواعيد مسجلة حالياً.' : 'No appointments scheduled yet.'}
           </div>

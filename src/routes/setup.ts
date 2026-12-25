@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { Router, type Response, type Request } from 'express';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { db, withTx } from '../db/index.ts';
 import {
   branches,
@@ -10,6 +10,7 @@ import {
   exchangeRates,
   localSessions,
   ownerClaims,
+  passwordResetTokens,
   users,
   workingHours,
 } from '../db/schema.ts';
@@ -17,6 +18,7 @@ import {
   STATIC_CURRENCIES,
   hasAnyClinic,
   initializeFirstClinic,
+  initializeNewIndependentClinic,
 } from '../db/bootstrap.ts';
 import {
   AUTH_COOKIE_NAME,
@@ -29,6 +31,7 @@ import {
 import { hashPassword, sha256Hex, signJwt, verifyPassword } from '../lib/local-auth.ts';
 import { appendAuditLog } from '../lib/audit.ts';
 import { createRateLimiter } from '../middleware/rateLimit.ts';
+import { validatePasswordPolicy } from '../lib/passwordPolicy.ts';
 import { seedFiveSamplePatients } from '../db/seed-local.ts';
 import {
   getQaTestClinicStatus,
@@ -40,9 +43,18 @@ import {
 export const setupRouter = Router();
 
 const authLimiter = createRateLimiter({
-  windowMs: 60_000,
-  maxRequests: 30,
-  keyPrefix: 'local-auth',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 5,
+  keyPrefix: 'auth_login',
+  keyGenerator: (req: Request) => {
+    const clientIp =
+      (typeof req.ip === 'string' && req.ip) ||
+      (typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress) ||
+      'unknown';
+    const body = (req.body ?? {}) as { identifier?: string; email?: string };
+    const ident = String(body.identifier || body.email || '').trim().toLowerCase();
+    return `${clientIp}:${ident}`;
+  },
 });
 
 const ALLOWED_STAFF_ROLES = new Set([
@@ -325,6 +337,66 @@ setupRouter.post('/auth/claim-owner', authLimiter, async (req, res) => {
   }
 });
 
+setupRouter.post('/auth/signup', authLimiter, async (req, res) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const clinicNameAr = String(body.clinicNameAr ?? body.clinicName ?? '').trim();
+    const fullNameAr = String(body.fullNameAr ?? body.fullName ?? '').trim();
+    const email = String(body.email ?? '').trim().toLowerCase();
+    const password = String(body.password ?? '');
+    const confirmPassword = String(body.confirmPassword ?? '');
+    const baseCurrency = body.baseCurrency === 'SYP' ? 'SYP' : 'USD';
+
+    if (!clinicNameAr) {
+      res.status(400).json({ error: 'اسم العيادة مطلوب.' });
+      return;
+    }
+    if (!fullNameAr) {
+      res.status(400).json({ error: 'الاسم الكامل مطلوب.' });
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      res.status(400).json({ error: 'البريد الإلكتروني غير صالح.' });
+      return;
+    }
+    if (!password || password.length < 8 || password.length > 256) {
+      res.status(400).json({ error: 'يجب ألا تقل كلمة المرور عن 8 أحرف.' });
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({ error: 'كلمتا المرور غير متطابقتين.' });
+      return;
+    }
+
+    const result = await initializeNewIndependentClinic({
+      clinicName: clinicNameAr,
+      clinicNameAr,
+      adminFullName: fullNameAr,
+      adminFullNameAr: fullNameAr,
+      email,
+      password,
+      baseCurrency,
+      reportingCurrency: baseCurrency,
+      defaultToothScheme: 'FDI',
+      sypPerUsdRate: '15000',
+    });
+
+    const { token } = await issueSessionForUser(req, res, result.user, true);
+    res.status(201).json({
+      ok: true,
+      token,
+      clinic: result.clinic,
+      branch: result.branch,
+      chair: result.chair,
+      user: sanitizeUser(result.user),
+      permissions: getPermissionsForRole(result.user.role),
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'فشل إنشاء الحساب والعيادة';
+    res.status(400).json({ error: msg.includes(':') ? msg.split(':')[1] : msg });
+  }
+});
+
 // Public: First Run Wizard initializes clinic + admin + optional 5 sample patients
 setupRouter.post('/setup/initialize', authLimiter, async (req, res) => {
   try {
@@ -536,6 +608,111 @@ setupRouter.post('/auth/logout', async (req: AuthRequest, res) => {
   } catch {
     clearSessionCookie(req, res);
     res.json({ ok: true });
+  }
+});
+
+function validatePassword(password: string): string | null {
+  const policy = validatePasswordPolicy(password);
+  if (!policy.isValid) {
+    return 'كلمة المرور غير مستوفية للشروط الأمنية (8 أحرف على الأقل، حرف كبير، حرف صغير، رقم، ورمز خاص).';
+  }
+  return null;
+}
+
+// Password reset request (public, returns generic success message regardless of user existence)
+setupRouter.post('/auth/forgot-password', async (req, res) => {
+  try {
+    const { email } = (req.body ?? {}) as { email?: string };
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const genericResponse = {
+      ok: true,
+      message:
+        'إذا كان البريد الإلكتروني مسجلاً، فقد تم إنشاء طلب إعادة تعيين كلمة المرور. (ملاحظة: يتطلب التسليم الفعلي ربط قناة إرسال مثل البريد أو الرسائل النصية من قبل مالك النظام).',
+    };
+    if (!cleanEmail) {
+      res.json(genericResponse);
+      return;
+    }
+    const [user] = await db
+      .select()
+      .from(users)
+      .where(sql`lower(${users.email}) = ${cleanEmail}`)
+      .limit(1);
+
+    if (user) {
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = sha256Hex(rawToken);
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+      await db.insert(passwordResetTokens).values({
+        clinicId: user.clinicId,
+        userId: user.id,
+        tokenHash,
+        expiresAt,
+      });
+      // Note: Token stored hashed only, single-use, short expiry. Delivery requires external channel configured by owner.
+    }
+    res.json(genericResponse);
+  } catch (err) {
+    console.error('Forgot password error:', err);
+    res.json({
+      ok: true,
+      message:
+        'إذا كان البريد الإلكتروني مسجلاً، فقد تم إنشاء طلب إعادة تعيين كلمة المرور. (ملاحظة: يتطلب التسليم الفعلي ربط قناة إرسال مثل البريد أو الرسائل النصية من قبل مالك النظام).',
+    });
+  }
+});
+
+// Password reset execution
+setupRouter.post('/auth/reset-password', async (req, res) => {
+  try {
+    const { token, newPassword } = (req.body ?? {}) as { token?: string; newPassword?: string };
+    const cleanToken = String(token || '').trim();
+    const cleanPassword = String(newPassword || '');
+    if (!cleanToken || !cleanPassword) {
+      res.status(400).json({ error: 'رمز التعيين وكلمة المرور الجديدة مطلوبان.' });
+      return;
+    }
+    const validationErr = validatePassword(cleanPassword);
+    if (validationErr) {
+      res.status(400).json({ error: validationErr });
+      return;
+    }
+    const tokenHash = sha256Hex(cleanToken);
+    const nowIsoStr = new Date().toISOString();
+    const [resetRecord] = await db
+      .select()
+      .from(passwordResetTokens)
+      .where(and(eq(passwordResetTokens.tokenHash, tokenHash), isNull(passwordResetTokens.usedAt), gt(passwordResetTokens.expiresAt, nowIsoStr)))
+      .limit(1);
+
+    if (!resetRecord) {
+      res.status(400).json({ error: 'رمز إعادة التعيين غير صالح أو منتهي الصلاحية.' });
+      return;
+    }
+
+    const newHash = hashPassword(cleanPassword);
+    await withTx(async (tx) => {
+      await tx
+        .update(passwordResetTokens)
+        .set({ usedAt: nowIsoStr })
+        .where(eq(passwordResetTokens.id, resetRecord.id));
+      await tx
+        .update(users)
+        .set({ passwordHash: newHash, failedLoginAttempts: 0, lockedUntil: null })
+        .where(eq(users.id, resetRecord.userId));
+      await tx
+        .update(localSessions)
+        .set({ revokedAt: nowIsoStr })
+        .where(and(eq(localSessions.userId, resetRecord.userId), isNull(localSessions.revokedAt)));
+    });
+
+    res.json({
+      ok: true,
+      message: 'تم تحديث كلمة المرور بنجاح. يرجى تسجيل الدخول بكلمة المرور الجديدة.',
+    });
+  } catch (err) {
+    console.error('Reset password error:', err);
+    res.status(500).json({ error: 'فشل إعادة تعيين كلمة المرور.' });
   }
 });
 
